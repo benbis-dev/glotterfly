@@ -20,16 +20,19 @@ import {
  * components, in the only order that keeps inference unreachable until
  * every gate has passed:
  *
- * 1. Build the authorization URL and hand it to the caller-supplied
- *    browser step, which returns the callback URL.
- * 2. Parse and state-check the callback against the pending transaction.
+ * 1. Build the authorization URL on the pinned official endpoint and
+ *    hand it to the caller-supplied browser step, which returns the
+ *    callback URL.
+ * 2. Require the callback to come from the exact expected extension
+ *    page, then parse and state-check it against the transaction.
  * 3. Exchange the code at the fixed token endpoint. The exchange already
  *    asserts the direct-inference scope; it is asserted again here so the
  *    gate is explicit at the composition boundary.
  * 4. Validate the ID token cryptographically (signature, issuer, exact
  *    audience, expiry, nonce, subject) before anything is used.
  * 5. Refuse an access token whose lifetime has already run out.
- * 6. Only then list models and stream one response to completion.
+ * 6. Only then list models, recheck lifetime and cancellation, and
+ *    stream one response to completion.
  *
  * This module stores nothing, returns no token material, and adds no
  * endpoint, permission or persistence of its own. It is not wired into
@@ -49,10 +52,21 @@ export interface OrchestratorDependencies {
   now?: () => Date;
 }
 
+// Fixed documented SIWC authorization endpoint. Never supplied by page
+// content or callers, so transaction parameters cannot be sent to an
+// arbitrary sign-in site.
+const OPENAI_AUTHORIZATION_ENDPOINT = "https://auth.openai.com/api/accounts/authorize";
+
 export interface SignInAndRespondInput {
-  authorizationEndpoint: string;
   agentName: string;
   transaction: AuthorizationTransaction;
+  /**
+   * Exact extension callback page the trusted browser adapter expects,
+   * without query or fragment, for example
+   * chrome-extension://<extension-id>/oauth-callback.html. A callback
+   * from any other scheme, host or path is refused before exchange.
+   */
+  expectedCallbackUrl: string;
   /**
    * Browser step: open the authorization URL for the user and resolve
    * with the callback URL the provider returns to. The orchestrator
@@ -89,12 +103,13 @@ export async function signInAndRespond(
 
   signal?.throwIfAborted();
   const authorizationUrl = buildAuthorizationUrl({
-    authorizationEndpoint: input.authorizationEndpoint,
+    authorizationEndpoint: OPENAI_AUTHORIZATION_ENDPOINT,
     agentName: input.agentName,
     transaction,
   });
   const callbackUrl = await input.openAuthorization(authorizationUrl);
   signal?.throwIfAborted();
+  assertExpectedCallback(callbackUrl, input.expectedCallbackUrl);
 
   const { code, issuedClientId } = parseAuthorizationCallback(callbackUrl, transaction);
 
@@ -121,10 +136,13 @@ export async function signInAndRespond(
   });
 
   const accessTokenExpiresAt = exchangeStartedAt.getTime() + tokens.expires_in * 1000;
-  if (now().getTime() >= accessTokenExpiresAt) {
-    throw new Error("SIWC access token expired before inference");
-  }
-  signal?.throwIfAborted();
+  const assertAccessTokenLive = () => {
+    if (now().getTime() >= accessTokenExpiresAt) {
+      throw new Error("SIWC access token expired before inference");
+    }
+    signal?.throwIfAborted();
+  };
+  assertAccessTokenLive();
 
   const models = await listModels({ accessToken: tokens.access_token, fetchImpl }, signal);
   const model = input.request.model ?? models[0];
@@ -132,6 +150,10 @@ export async function signInAndRespond(
     throw new Error("No available model for the requested response");
   }
 
+  // Model listing can outlive a short access-token lifetime or the
+  // caller's patience. Recheck both immediately before page text and
+  // the credential are sent to /responses.
+  assertAccessTokenLive();
   const completed = await streamResponse(
     { accessToken: tokens.access_token, fetchImpl },
     {
@@ -149,4 +171,29 @@ export async function signInAndRespond(
     text: completed.text,
     completedEvent: completed.completedEvent,
   };
+}
+
+function assertExpectedCallback(callbackUrl: string, expectedCallbackUrl: string): void {
+  const expected = new URL(expectedCallbackUrl);
+  if (
+    expected.protocol !== "chrome-extension:" ||
+    !expected.hostname ||
+    expected.username ||
+    expected.password ||
+    expected.search ||
+    expected.hash
+  ) {
+    throw new Error("Expected OAuth callback must be an extension page URL");
+  }
+  const callback = new URL(callbackUrl);
+  if (
+    callback.protocol !== expected.protocol ||
+    callback.hostname !== expected.hostname ||
+    callback.pathname !== expected.pathname ||
+    callback.username ||
+    callback.password ||
+    callback.hash
+  ) {
+    throw new Error("OAuth callback did not come from the expected extension page");
+  }
 }

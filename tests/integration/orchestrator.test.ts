@@ -67,6 +67,7 @@ interface FakeProviderOptions {
   expiresIn?: number;
   modelsStatus?: number;
   responsesStatus?: number;
+  onModels?: () => void;
 }
 
 interface FakeProvider {
@@ -109,6 +110,7 @@ async function fakeProvider(options: FakeProviderOptions = {}): Promise<FakeProv
         return Promise.resolve(new Response(null, { status: 401 }));
       }
       if (url === MODELS_URL) {
+        options.onModels?.();
         if (options.modelsStatus !== undefined) {
           return Promise.resolve(new Response(null, { status: options.modelsStatus }));
         }
@@ -141,23 +143,27 @@ async function fakeProvider(options: FakeProviderOptions = {}): Promise<FakeProv
 interface RunOptions {
   now?: () => Date;
   callbackState?: string;
+  callbackUrl?: (state: string) => string;
+  signal?: AbortSignal;
 }
 
 function run(provider: FakeProvider, options: RunOptions = {}) {
   const seenAuthorizationUrls: URL[] = [];
   const result = signInAndRespond(
     {
-      authorizationEndpoint: "https://auth.example.test/api/accounts/authorize",
       agentName: "Glotterfly",
       transaction: transaction(),
+      expectedCallbackUrl: "chrome-extension://example/oauth-callback.html",
       openAuthorization: (authorizationUrl) => {
         seenAuthorizationUrls.push(authorizationUrl);
         const state = options.callbackState ?? authorizationUrl.searchParams.get("state") ?? "";
         return Promise.resolve(
-          `chrome-extension://example/oauth-callback.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
+          options.callbackUrl?.(state) ??
+            `chrome-extension://example/oauth-callback.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
         );
       },
       request: { input: [{ role: "user", content: "Translate Hello" }] },
+      ...(options.signal ? { signal: options.signal } : {}),
     },
     {
       fetchImpl: provider.fetchImpl,
@@ -182,6 +188,8 @@ describe("synthetic orchestrator acceptance", () => {
     });
 
     const authorizationUrl = seenAuthorizationUrls[0];
+    expect(authorizationUrl?.origin).toBe("https://auth.openai.com");
+    expect(authorizationUrl?.pathname).toBe("/api/accounts/authorize");
     expect(authorizationUrl?.searchParams.get("response_type")).toBe("code");
     expect(authorizationUrl?.searchParams.get("client_id")).toBe(DYNAMIC_AGENT_CLIENT_ID);
     expect(authorizationUrl?.searchParams.get("nonce")).toBe(NONCE);
@@ -218,6 +226,28 @@ describe("synthetic orchestrator acceptance", () => {
     expect(provider.calls).toEqual([]);
   });
 
+  it.each([
+    ["data URL", (state: string) => `data:text/plain,synthetic?code=synthetic-code&state=${state}`],
+    [
+      "wrong extension host",
+      (state: string) =>
+        `chrome-extension://other/oauth-callback.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
+    ],
+    [
+      "wrong extension path",
+      (state: string) =>
+        `chrome-extension://example/other.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
+    ],
+  ])("fails before exchange on a callback from a %s", async (_label, callbackUrl) => {
+    const provider = await fakeProvider();
+    const { result } = run(provider, { callbackUrl });
+
+    await expect(result).rejects.toThrow(
+      "OAuth callback did not come from the expected extension page",
+    );
+    expect(provider.calls).toEqual([]);
+  });
+
   it("never reaches inference when the ID-token nonce is wrong", async () => {
     const provider = await fakeProvider({ nonce: "other-nonce-other-nonce-other" });
     const { result } = run(provider);
@@ -251,6 +281,30 @@ describe("synthetic orchestrator acceptance", () => {
 
     await expect(result).rejects.toThrow("SIWC access token expired before inference");
     expect(provider.calls).toEqual([OPENAI_TOKEN_ENDPOINT]);
+  });
+
+  it("rechecks access token lifetime after model listing and never streams", async () => {
+    const provider = await fakeProvider({ expiresIn: 1 });
+    // Clock reads in order: exchange anchor, ID-token validation,
+    // pre-models gate, then the pre-stream gate two seconds later.
+    const readings = [NOW, NOW, NOW, new Date(NOW.getTime() + 2_000)];
+    const { result } = run(provider, { now: () => readings.shift() ?? NOW });
+
+    await expect(result).rejects.toThrow("SIWC access token expired before inference");
+    expect(provider.calls).toEqual([OPENAI_TOKEN_ENDPOINT, MODELS_URL]);
+  });
+
+  it("rechecks cancellation after model listing and never streams", async () => {
+    const controller = new AbortController();
+    const provider = await fakeProvider({
+      onModels: () => {
+        controller.abort();
+      },
+    });
+    const { result } = run(provider, { signal: controller.signal });
+
+    await expect(result).rejects.toThrow();
+    expect(provider.calls).toEqual([OPENAI_TOKEN_ENDPOINT, MODELS_URL]);
   });
 
   it("fails closed on a redirect from model listing and never streams", async () => {
