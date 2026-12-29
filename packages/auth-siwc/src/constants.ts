@@ -12,3 +12,7 @@ export const SIWC_SCOPES = [
   REQUIRED_DIRECT_SCOPE,
 ] as const;
 export const OAUTH_RULE_ID = 7001;
+// Fixed documented SIWC issuer and JWKS from OpenAI discovery. Never supplied
+// by page content or callers.
+export const OPENAI_ISSUER = "https://auth.openai.com";
+export const OPENAI_JWKS_URI = "https://auth.openai.com/.well-known/jwks.json";
