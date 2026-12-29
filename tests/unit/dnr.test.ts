@@ -11,6 +11,7 @@ describe("loopback DNR rule", () => {
     expect(regex.test("http://127.0.0.1:53147/auth/callback?code=a&state=b")).toBe(true);
     expect(regex.test("http://127.0.0.1:53148/auth/callback?code=a&state=b")).toBe(false);
     expect(regex.test("http://127.0.0.1:53147/other?code=a")).toBe(false);
+    expect(regex.test("http://127.0.0.1:53147/auth/CALLBACK?code=a")).toBe(false);
   });
 
   it("checks regex support before installing the session rule", async () => {
@@ -27,5 +28,8 @@ describe("loopback DNR rule", () => {
     expect(updateSessionRules.mock.calls[0]?.[0].addRules?.[0]?.condition.regexFilter).toContain(
       "53147",
     );
+    expect(
+      updateSessionRules.mock.calls[0]?.[0].addRules?.[0]?.condition.isUrlFilterCaseSensitive,
+    ).toBe(true);
   });
 });
