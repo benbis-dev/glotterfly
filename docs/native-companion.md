@@ -38,7 +38,10 @@ decision changed explicitly before it is justified on convenience alone.
 
 A small native messaging host stores one SIWC credential bundle in the
 operating system keychain and returns it only to the privileged extension
-runtime. The extension still performs token refresh and OpenAI requests with
+runtime. This single-bundle sketch covers one-account feasibility only.
+It does not design production account handling, such as multiple accounts
+or account switching; that needs its own design and review before any
+production use. The extension still performs token refresh and OpenAI requests with
 fixed endpoints, exactly as in `docs/architecture.md`.
 
 - Solves: refresh credentials resting in browser storage between sessions.
@@ -102,9 +105,11 @@ trust boundary in this repository. The operation set is closed:
   credential features with a specific error, it does not degrade silently.
 - `status`: whether a credential bundle exists, plus non-secret metadata
   only, such as expiry. Never token material.
-- `store`: save one credential bundle, bound to the issued SIWC client
-  identifier and the opaque installation identifier, with a generation number
-  so a stale write cannot overwrite a newer login or resurrect a logout.
+- `store`: save one credential bundle (one-account feasibility only,
+  not production account handling), bound to the issued SIWC client
+  identifier and the opaque installation identifier, with a generation
+  number so a stale write cannot overwrite a newer login or resurrect a
+  logout.
 - `load`: return the bundle to the privileged extension runtime only.
 - `delete`: remove the bundle. Logout must call this and must report failure
   honestly if deletion fails.
@@ -159,8 +164,12 @@ Open platform questions for the spike, in order:
 - The helper must validate every field it receives anyway. A caller-supplied
   client identifier or installation identifier is a binding check, not an
   authentication credential.
-- A stolen or copied keychain entry must not be usable from a different
-  installation identifier without a fresh sign-in.
+- Rejecting a mismatched installation identifier only rejects mismatched
+  local metadata. The identifier is not authentication, and this check
+  does not prevent replay of a copied bearer token elsewhere. The design
+  must not claim otherwise; any protection against copied tokens has to
+  come from the credential format and provider controls, checked against
+  current SIWC guidance at the feasibility gate.
 - Cancellation and logout semantics from `docs/threat-model.md` still apply:
   deleting credentials must stop new work, and in-flight requests keep their
   existing abort behaviour.
