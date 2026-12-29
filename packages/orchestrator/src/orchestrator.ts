@@ -178,6 +178,7 @@ function assertExpectedCallback(callbackUrl: string, expectedCallbackUrl: string
   if (
     expected.protocol !== "chrome-extension:" ||
     !expected.hostname ||
+    expected.port ||
     expected.username ||
     expected.password ||
     expected.search ||
@@ -189,6 +190,7 @@ function assertExpectedCallback(callbackUrl: string, expectedCallbackUrl: string
   if (
     callback.protocol !== expected.protocol ||
     callback.hostname !== expected.hostname ||
+    callback.port ||
     callback.pathname !== expected.pathname ||
     callback.username ||
     callback.password ||

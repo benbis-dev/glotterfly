@@ -234,6 +234,11 @@ describe("synthetic orchestrator acceptance", () => {
         `chrome-extension://other/oauth-callback.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
     ],
     [
+      "extension host with an explicit port",
+      (state: string) =>
+        `chrome-extension://example:123/oauth-callback.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
+    ],
+    [
       "wrong extension path",
       (state: string) =>
         `chrome-extension://example/other.html?code=synthetic-code&state=${state}&client_id=${CLIENT}`,
