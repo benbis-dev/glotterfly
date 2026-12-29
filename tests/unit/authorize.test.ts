@@ -16,9 +16,12 @@ function transaction(clientId: string): AuthorizationTransaction {
   };
 }
 
-function authorizationUrl(clientId: string): URL {
+function authorizationUrl(
+  clientId: string,
+  authorizationEndpoint = "https://auth.example.test/api/accounts/authorize",
+): URL {
   return buildAuthorizationUrl({
-    authorizationEndpoint: "https://auth.example.test/api/accounts/authorize",
+    authorizationEndpoint,
     agentName: "Glotterfly",
     transaction: transaction(clientId),
   });
@@ -45,5 +48,16 @@ describe("SIWC authorization URL", () => {
     );
     expect(url.searchParams.get("state")).toBe("state-state-state-state-state");
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+  });
+
+  it("deletes a stale endpoint agent_name_hint for an issued client id", () => {
+    const url = authorizationUrl(
+      "issued-123",
+      "https://auth.example.test/api/accounts/authorize?agent_name_hint=stale&provider_param=keep",
+    );
+
+    expect(url.searchParams.has("agent_name_hint")).toBe(false);
+    expect(url.searchParams.get("provider_param")).toBe("keep");
+    expect(url.searchParams.get("client_id")).toBe("issued-123");
   });
 });

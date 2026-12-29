@@ -24,6 +24,11 @@ export function buildAuthorizationUrl(input: AuthorizationUrlInput): URL {
   // with an issued client ID, even if the caller still passes a name.
   if (transaction.clientId === DYNAMIC_AGENT_CLIENT_ID) {
     url.searchParams.set("agent_name_hint", agentName);
+  } else {
+    // The endpoint itself may already carry a stale hint. Delete it so
+    // the returning request omits the parameter entirely, while any
+    // unrelated endpoint query parameters are preserved.
+    url.searchParams.delete("agent_name_hint");
   }
   url.searchParams.set("ext_agent_host_id", transaction.hostId);
   return url;
