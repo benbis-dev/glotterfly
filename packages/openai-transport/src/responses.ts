@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { errorFromResponse } from "./errors";
-import type { OpenAIClientOptions } from "./models";
+import { OPENAI_RESPONSES_ENDPOINT, type OpenAIClientOptions } from "./models";
 import { parseSseStream } from "./sse";
 
 const eventSchema = z.looseObject({ type: z.string().min(1) });
@@ -27,8 +27,7 @@ export async function streamResponse(
   signal?: AbortSignal,
 ): Promise<CompletedResponse> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const apiBaseUrl = options.apiBaseUrl ?? "https://api.openai.com/v1";
-  const response = await fetchImpl(`${apiBaseUrl}/responses`, {
+  const response = await fetchImpl(OPENAI_RESPONSES_ENDPOINT, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${options.accessToken}`,
@@ -41,6 +40,8 @@ export async function streamResponse(
       store: false,
       stream: true,
     }),
+    // Never follow a redirect carrying the access token and page text.
+    redirect: "error",
     ...(signal !== undefined ? { signal } : {}),
   });
   if (!response.ok) throw await errorFromResponse(response);
