@@ -260,6 +260,19 @@ importers:
         specifier: 5.8.3
         version: 5.8.3
 
+  packages/orchestrator:
+    dependencies:
+      '@glotterfly/auth-siwc':
+        specifier: workspace:*
+        version: link:../auth-siwc
+      '@glotterfly/openai-transport':
+        specifier: workspace:*
+        version: link:../openai-transport
+    devDependencies:
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
   packages/protocol:
     dependencies:
       zod:
