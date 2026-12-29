@@ -1,4 +1,4 @@
-import { OPENAI_RESOURCE, SIWC_SCOPES } from "./constants";
+import { DYNAMIC_AGENT_CLIENT_ID, OPENAI_RESOURCE, SIWC_SCOPES } from "./constants";
 import type { AuthorizationTransaction } from "./transaction";
 
 export interface AuthorizationUrlInput {
@@ -19,7 +19,12 @@ export function buildAuthorizationUrl(input: AuthorizationUrlInput): URL {
   url.searchParams.set("nonce", transaction.nonce);
   url.searchParams.set("code_challenge", transaction.challenge);
   url.searchParams.set("code_challenge_method", "S256");
-  url.searchParams.set("agent_name_hint", agentName);
+  // Official SIWC sign-in docs: agent_name_hint belongs only on the
+  // initial dynamic-registration request. Omit it when reauthorizing
+  // with an issued client ID, even if the caller still passes a name.
+  if (transaction.clientId === DYNAMIC_AGENT_CLIENT_ID) {
+    url.searchParams.set("agent_name_hint", agentName);
+  }
   url.searchParams.set("ext_agent_host_id", transaction.hostId);
   return url;
 }
