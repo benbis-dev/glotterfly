@@ -45,7 +45,7 @@ export async function validateIdTokenWithKeySet(
       algorithms: ["RS256"],
       issuer: OPENAI_ISSUER,
       audience: clientId,
-      requiredClaims: ["iss", "aud", "exp", "nonce", "sub"],
+      requiredClaims: ["iss", "aud", "exp", "iat", "nonce", "sub"],
       ...(now ? { currentDate: now } : {}),
     }));
   } catch {
@@ -53,9 +53,18 @@ export async function validateIdTokenWithKeySet(
     // token or provider detail must never reach logs or UI.
     throw new Error("ID token validation failed");
   }
-  // Exact audience: a multi-audience token is not this client's ID token,
-  // even when this client is one of the audiences.
-  if (payload.aud !== clientId) throw new Error("ID token validation failed");
+  // Exact audience: OIDC Core allows `aud` as a scalar or an array. A
+  // singleton array naming only this client is the same audience; a
+  // multi-audience token is not this client's ID token, even when this
+  // client is one of the audiences.
+  const audienceOk =
+    payload.aud === clientId ||
+    (Array.isArray(payload.aud) && payload.aud.length === 1 && payload.aud[0] === clientId);
+  if (!audienceOk) throw new Error("ID token validation failed");
+  // OIDC Core requires a numeric issuance time.
+  if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat)) {
+    throw new Error("ID token validation failed");
+  }
   if (payload["nonce"] !== nonce) throw new Error("ID token validation failed");
   if (typeof payload.sub !== "string" || !payload.sub) {
     throw new Error("ID token validation failed");
@@ -82,8 +91,10 @@ export async function validateIdTokenWithKeySet(
 /**
  * Validate a SIWC ID token cryptographically before any credential storage
  * or inference: RS256 signature against the pinned official JWKS, exact
- * issuer, exact issued-client audience, required expiry, exact nonce, and
- * a non-empty subject (matching `expectedSubject` for a returning identity).
+ * issuer, exact issued-client audience (scalar or singleton array, never
+ * multi-audience), required expiry and numeric issuance time, exact nonce,
+ * and a non-empty subject (matching `expectedSubject` for a returning
+ * identity).
  */
 export const validateIdToken: OidcValidator = (input) =>
   validateIdTokenWithKeySet(input, remoteJwks);

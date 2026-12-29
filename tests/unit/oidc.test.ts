@@ -59,6 +59,12 @@ describe("SIWC ID-token validation (synthetic keys only)", () => {
     });
   });
 
+  it("accepts a singleton audience array naming only this client", async () => {
+    await expect(validate(await token({ aud: [CLIENT] }))).resolves.toMatchObject({
+      subject: "synthetic-subject",
+    });
+  });
+
   it.each([
     ["wrong signature", () => token({}, { key: otherKey })],
     ["wrong issuer", () => token({ iss: "https://example.invalid" })],
@@ -66,6 +72,8 @@ describe("SIWC ID-token validation (synthetic keys only)", () => {
     ["multi audience", () => token({ aud: [CLIENT, "oaiapp_other"] })],
     ["expired", () => token({ exp: NOW_S - 1 })],
     ["missing expiry", () => token({}, { omit: ["exp"] })],
+    ["missing issuance time", () => token({}, { omit: ["iat"] })],
+    ["malformed issuance time", () => token({ iat: "not-a-number" })],
     ["wrong nonce", () => token({ nonce: "other-nonce-other-nonce-other" })],
     ["missing nonce", () => token({}, { omit: ["nonce"] })],
     ["missing subject", () => token({}, { omit: ["sub"] })],
