@@ -101,6 +101,10 @@ async function fakeProvider(
       );
     }
     if (url === "https://api.openai.com/v1/responses") {
+      const headers = init?.headers as Record<string, string> | undefined;
+      if (headers?.["Authorization"] !== "Bearer synthetic-access") {
+        return Promise.resolve(new Response(null, { status: 401 }));
+      }
       const rawBody = typeof init?.body === "string" ? init.body : "{}";
       responseBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
       return Promise.resolve(
