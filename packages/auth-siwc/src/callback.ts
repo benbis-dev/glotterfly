@@ -7,6 +7,10 @@ const callbackQuerySchema = z
     code: z.string().min(1).optional(),
     state: z.string().min(1).optional(),
     client_id: z.string().min(1).optional(),
+    // The provider may include granted scopes on the registration
+    // callback. Accept and ignore them: granted scopes are read from
+    // the token response, never trusted from the callback query.
+    scope: z.string().min(1).optional(),
     error: z.string().min(1).optional(),
     error_description: z.string().optional(),
   })
@@ -26,13 +30,19 @@ export function parseAuthorizationCallback(
     throw new Error("OAuth callback must be handled by an extension page");
   }
 
-  const parsed = callbackQuerySchema.parse(Object.fromEntries(url.searchParams.entries()));
+  const entries = [...url.searchParams.entries()];
+  if (new Set(entries.map(([key]) => key)).size !== entries.length) {
+    throw new Error("OAuth callback has duplicate parameters");
+  }
+  const parsed = callbackQuerySchema.parse(Object.fromEntries(entries));
+  // State binds the callback to this attempt, so it is validated
+  // before any error text from the query is trusted or surfaced.
+  if (!parsed.state || parsed.state !== transaction.state) throw new Error("OAuth state mismatch");
   if (parsed.error) {
     throw new Error(
       parsed.error_description ? `${parsed.error}: ${parsed.error_description}` : parsed.error,
     );
   }
-  if (!parsed.state || parsed.state !== transaction.state) throw new Error("OAuth state mismatch");
   if (!parsed.code) throw new Error("OAuth callback is missing code");
 
   if (transaction.clientId === DYNAMIC_AGENT_CLIENT_ID) {
