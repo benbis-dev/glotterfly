@@ -2,6 +2,7 @@ export * from "./authorize";
 export * from "./callback";
 export * from "./constants";
 export * from "./dnr";
+export * from "./exchange";
 export * from "./oidc";
 export * from "./pkce";
 export * from "./refresh";
