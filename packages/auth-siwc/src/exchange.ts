@@ -26,16 +26,16 @@ export class InvalidGrantError extends Error {
 
 const oauthErrorSchema = z.looseObject({ error: z.string().min(1) });
 
-async function readOauthErrorCode(response: Response): Promise<string | undefined> {
+async function isInvalidGrant(response: Response): Promise<boolean> {
   try {
     const parsed = oauthErrorSchema.safeParse(await response.json());
-    if (!parsed.success) return undefined;
-    // Only a plain OAuth error code is ever surfaced. Descriptions and
-    // any other response fields stay unread so nothing sensitive from
-    // the payload can reach an error message or a log.
-    return /^[a-z][a-z0-9_]*$/u.test(parsed.data.error) ? parsed.data.error : undefined;
+    // Only the recognized terminal code is ever acted on, and it is
+    // never echoed from the payload. A provider-supplied error string
+    // could equal the authorization code itself, so no raw error value,
+    // description, or other response field reaches an error message.
+    return parsed.success && parsed.data.error === "invalid_grant";
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -82,23 +82,27 @@ export async function exchangeAuthorizationCode(
         Accept: "application/json",
       },
       body,
+      // Never follow a redirect with the code and verifier in the form
+      // body: a 307/308 would resend both to the redirect target.
+      redirect: "error",
       ...(signal ? { signal } : {}),
     });
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw error;
+    if (error instanceof Error && error.name === "AbortError") {
+      // Fresh generic abort: the original message could carry the code
+      // or verifier, so it is never rethrown or attached as a cause.
+      const aborted = new Error("Token exchange aborted");
+      aborted.name = "AbortError";
+      throw aborted;
+    }
     // The original error is deliberately not attached as a cause: its
     // message is not needed and must not carry request detail into logs.
   }
   if (!response) throw new Error("Token exchange request failed");
 
   if (!response.ok) {
-    const errorCode = await readOauthErrorCode(response);
-    if (errorCode === "invalid_grant") throw new InvalidGrantError();
-    throw new Error(
-      errorCode
-        ? `Token exchange failed with HTTP ${String(response.status)} (${errorCode})`
-        : `Token exchange failed with HTTP ${String(response.status)}`,
-    );
+    if (await isInvalidGrant(response)) throw new InvalidGrantError();
+    throw new Error(`Token exchange failed with HTTP ${String(response.status)}`);
   }
 
   let payload: unknown;

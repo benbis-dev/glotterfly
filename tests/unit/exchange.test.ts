@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import {
   DYNAMIC_AGENT_CLIENT_ID,
@@ -56,6 +58,7 @@ describe("SIWC authorization code exchange", () => {
     const [url, init] = fetchImpl.mock.calls[0] ?? [];
     expect(url).toBe(OPENAI_TOKEN_ENDPOINT);
     expect(init?.method).toBe("POST");
+    expect(init?.redirect).toBe("error");
     expect(init?.headers).toEqual({
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
@@ -149,7 +152,18 @@ describe("SIWC authorization code exchange", () => {
         { code: "synthetic-code", issuedClientId: "oaiapp_issued", transaction: transaction() },
         httpFailure,
       ),
-    ).rejects.toThrow("Token exchange failed with HTTP 500 (server_error)");
+    ).rejects.toThrow("Token exchange failed with HTTP 500");
+
+    // A provider error string equal to the code itself must not surface.
+    const echoing = vi.fn<typeof fetch>(() =>
+      Promise.resolve(jsonResponse({ error: "synthetic_code_value" }, 400)),
+    );
+    const echoFailure = await exchangeAuthorizationCode(
+      { code: "synthetic_code_value", issuedClientId: "oaiapp_issued", transaction: transaction() },
+      echoing,
+    ).catch((error: unknown) => error);
+    expect((echoFailure as Error).message).toBe("Token exchange failed with HTTP 400");
+    expect((echoFailure as Error).message).not.toContain("synthetic_code_value");
 
     const malformed = vi.fn<typeof fetch>(() =>
       Promise.resolve(
@@ -211,5 +225,59 @@ describe("SIWC authorization code exchange", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [, init] = fetchImpl.mock.calls[0] ?? [];
     expect(init?.signal).toBe(controller.signal);
+  });
+
+  it("replaces an AbortError carrying detail with a fresh generic abort", async () => {
+    const original = new Error("aborted with synthetic-code and verifier detail");
+    original.name = "AbortError";
+    const fetchImpl = vi.fn<typeof fetch>(() => Promise.reject(original));
+
+    const failure = await exchangeAuthorizationCode(
+      { code: "synthetic-code", issuedClientId: "oaiapp_issued", transaction: transaction() },
+      fetchImpl,
+    ).catch((error: unknown) => error);
+
+    expect(failure).not.toBe(original);
+    expect((failure as Error).name).toBe("AbortError");
+    expect((failure as Error).message).toBe("Token exchange aborted");
+    expect((failure as Error).message).not.toContain("synthetic-code");
+    expect((failure as Error).cause).toBeUndefined();
+  });
+
+  it("refuses a real 307 redirect instead of resending the form body", async () => {
+    let secondHits = 0;
+    const server = createServer((req, res) => {
+      if (req.url === "/second") {
+        secondHits += 1;
+        req.resume();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      req.resume();
+      res.writeHead(307, { Location: "/second" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const realFetch: typeof fetch = (_url, init) =>
+        fetch(`http://127.0.0.1:${String(port)}/token`, init);
+
+      await expect(
+        exchangeAuthorizationCode(
+          { code: "synthetic-code", issuedClientId: "oaiapp_issued", transaction: transaction() },
+          realFetch,
+        ),
+      ).rejects.toThrow("Token exchange request failed");
+      expect(secondHits).toBe(0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    }
   });
 });
