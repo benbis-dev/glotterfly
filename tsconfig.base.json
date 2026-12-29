@@ -20,6 +20,7 @@
       "@glotterfly/auth-siwc": ["packages/auth-siwc/src/index.ts"],
       "@glotterfly/dom": ["packages/dom/src/index.ts"],
       "@glotterfly/openai-transport": ["packages/openai-transport/src/index.ts"],
+      "@glotterfly/orchestrator": ["packages/orchestrator/src/index.ts"],
       "@glotterfly/protocol": ["packages/protocol/src/index.ts"],
       "@glotterfly/translation": ["packages/translation/src/index.ts"]
     }

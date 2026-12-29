@@ -1,0 +1,20 @@
+{
+  "dependencies": {
+    "@glotterfly/auth-siwc": "workspace:*",
+    "@glotterfly/openai-transport": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "name": "@glotterfly/orchestrator",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "types": "./src/index.ts",
+  "version": "0.0.0"
+}

@@ -10,6 +10,7 @@
 /apps/extension/entrypoints/oauth-callback/ @taibenvenuti
 /packages/auth-siwc/ @taibenvenuti
 /packages/openai-transport/ @taibenvenuti
+/packages/orchestrator/ @taibenvenuti
 /packages/protocol/ @taibenvenuti
 /docs/permissions.md @taibenvenuti
 /docs/privacy.md @taibenvenuti
