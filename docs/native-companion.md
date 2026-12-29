@@ -41,8 +41,8 @@ operating system keychain and returns it only to the privileged extension
 runtime. This single-bundle sketch covers one-account feasibility only.
 It does not design production account handling, such as multiple accounts
 or account switching; that needs its own design and review before any
-production use. The extension still performs token refresh and OpenAI requests with
-fixed endpoints, exactly as in `docs/architecture.md`.
+production use. The extension still performs token refresh and OpenAI
+requests with fixed endpoints, exactly as in `docs/architecture.md`.
 
 - Solves: refresh credentials resting in browser storage between sessions.
 - Does not solve: tokens existing in privileged extension memory while in
