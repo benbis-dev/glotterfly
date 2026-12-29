@@ -7,6 +7,7 @@ Glotterfly is a security-sensitive Manifest V3 webpage translation extension.
 - System architecture → `docs/architecture.md`
 - Development and security rules → `docs/development-rules.md`
 - Current SIWC feasibility slice → `docs/siwc-spike.md`
+- Native companion fallback design → `docs/native-companion.md`
 - Threat model → `docs/threat-model.md`
 - Extension permissions → `docs/permissions.md`
 - Privacy model → `docs/privacy.md`

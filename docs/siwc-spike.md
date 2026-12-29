@@ -43,4 +43,4 @@ Do not add webpage translation code to this slice beyond one literal test string
 
 - If DNR cannot safely preserve callback parameters, try Chrome's documented URL-transform approach once. Do not scrape auth pages, browser history, or navigation internals as a workaround.
 - Do not claim browser-only production readiness until OpenAI confirms the DNR interception and memory-only browser-session token design are acceptable.
-- If browser token storage is rejected, use a minimal native keychain helper rather than weakening token handling.
+- If browser token storage is rejected, use a minimal native keychain helper rather than weakening token handling. See `docs/native-companion.md` for the reviewed fallback shape and its trigger conditions.
