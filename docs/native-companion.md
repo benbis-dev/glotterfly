@@ -215,3 +215,62 @@ closes this design as not built, which is a successful outcome for a fallback.
 - No live sign-in, token, or inference work.
 - No full-page translation UX, which remains behind the SIWC gate.
 - No analytics, telemetry, or developer backend, in the helper or elsewhere.
+
+## Mobile additive suite (proposed, not approved)
+
+A mobile app would be an additive suite member, not a pivot away from the
+extension. The extension stays, and the existing translation provider
+contract, fake provider, and batching and validation logic are the shared
+core. Shared across platforms: protocol and test fixtures, language and
+model UX. Not shared: DOM or capture code, and no cross-platform runtime
+abstraction until a second real consumer proves the need.
+
+Android first, native Kotlin, smallest real slice first:
+
+1. User-selected text or image through share or import, on-device OCR,
+   fake translator. No capture permission yet.
+2. Only after that, explicit opt-in MediaProjection for a selected app or
+   window, local OCR and diff, bounded user-visible output. Stop on OS
+   revoke, respect FLAG_SECURE, no continuous hidden capture and no
+   overlay over protected windows. Android 14 and later session consent
+   and foreground service rules apply:
+   https://developer.android.com/media/grow/media-projection
+3. Avoid AccessibilityService until proven necessary and approved. Play
+   accessibility policy requires declaration, consent, and preferring a
+   narrower API:
+   https://support.google.com/googleplay/android-developer/answer/16558241
+
+iOS starts with share or action extension plus selected screenshot OCR.
+ScreenCaptureKit full-display capture exists in iOS 27 and later samples
+(https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-on-ios),
+but screen capture is not an arbitrary cross-app translation overlay, and
+Apple screen recording consent and indicator rules apply
+(https://developer.apple.com/app-store/review/guidelines/). iOS capture
+needs its own feasibility test, with no parity claim against Android.
+
+Provider choice is explicit per session. Sign in with ChatGPT plan scopes
+and the supported exact loopback callback remain a hard gate
+(https://developers.openai.com/siwc/token-sharing-open-source/sign-in and
+the profiles and sessions docs); no browser storage tokens. BYOK is a
+separate credential path, only for provider contracts that explicitly
+support client usage. OpenAI guidance says no client-side API keys
+(https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety),
+so check each provider before implementation: no embedded developer keys
+and no secret proxy by default. Native secrets live in Keychain or
+Keystore-backed encrypted storage, never in logs or sync, and the
+extension credential strategy is reviewed separately. Send only selected
+text to the configured provider after user consent; no raw screenshot
+when local OCR suffices.
+
+Plan phases, each separately gated:
+
+1. Existing extension SIWC qualification.
+2. Native offline import, OCR, and fake provider.
+3. Selected capture feasibility per platform.
+4. Approved provider-specific credential and inference path.
+5. Dynamic UI.
+
+No mobile code, credentials, or paid calls until Tai directly confirms
+this expanded design and the policy gates. Platform limits above are the
+honest roadmap; do not market capture or overlay behaviour a platform
+does not allow.
