@@ -1,1 +1,14 @@
-* @taibenvenuti
+# Routine paths: agent reviewers, no Tai ping.
+* @lodra-muse @torla-dot
+
+# Sensitive paths: Tai review requested.
+# Last matching pattern wins in CODEOWNERS.
+/.github/CODEOWNERS @taibenvenuti
+/.github/workflows/ @taibenvenuti
+/apps/extension/wxt.config.ts @taibenvenuti
+/packages/auth-siwc/ @taibenvenuti
+/docs/permissions.md @taibenvenuti
+/docs/privacy.md @taibenvenuti
+/docs/threat-model.md @taibenvenuti
+/release.config.mjs @taibenvenuti
+/SECURITY.md @taibenvenuti
