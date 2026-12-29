@@ -7,18 +7,23 @@ const modelsResponseSchema = z.looseObject({
 
 export interface OpenAIClientOptions {
   accessToken: string;
-  apiBaseUrl?: string;
   fetchImpl?: typeof fetch;
 }
+
+// Fixed in the privileged runtime: callers and page-controlled messages
+// must never supply the API base URL.
+export const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";
+export const OPENAI_RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses";
 
 export async function listModels(
   options: OpenAIClientOptions,
   signal?: AbortSignal,
 ): Promise<string[]> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const apiBaseUrl = options.apiBaseUrl ?? "https://api.openai.com/v1";
-  const response = await fetchImpl(`${apiBaseUrl}/models`, {
+  const response = await fetchImpl(OPENAI_MODELS_ENDPOINT, {
     headers: { Authorization: `Bearer ${options.accessToken}` },
+    // Never follow a redirect carrying the access token.
+    redirect: "error",
     ...(signal !== undefined ? { signal } : {}),
   });
   if (!response.ok) throw await errorFromResponse(response);
