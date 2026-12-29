@@ -12,7 +12,11 @@ export interface DnrApi {
       id: number;
       priority: number;
       action: { type: "redirect"; redirect: { regexSubstitution: string } };
-      condition: { regexFilter: string; resourceTypes: ["main_frame"] };
+      condition: {
+        regexFilter: string;
+        isUrlFilterCaseSensitive: true;
+        resourceTypes: ["main_frame"];
+      };
     }[];
   }): Promise<void>;
 }
@@ -48,7 +52,7 @@ export async function installLoopbackIntercept(
           type: "redirect",
           redirect: { regexSubstitution: `${extensionCallbackUrl}\\1` },
         },
-        condition: { regexFilter, resourceTypes: ["main_frame"] },
+        condition: { regexFilter, isUrlFilterCaseSensitive: true, resourceTypes: ["main_frame"] },
       },
     ],
   });

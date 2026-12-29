@@ -112,6 +112,11 @@ test("redirects only the exact loopback callback to the extension page", async (
     await expect(page.getByRole("heading", { name: "loopback server" })).toBeVisible();
     expect(new URL(page.url()).pathname).toBe("/other");
 
+    // Wrong case: the callback path in another case is not redirected.
+    await page.goto(`http://127.0.0.1:${String(callbackServer.port)}/auth/CALLBACK?${fakeQuery}`);
+    await expect(page.getByRole("heading", { name: "loopback server" })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe("/auth/CALLBACK");
+
     // Exact callback: redirected to the extension page, query preserved,
     // and the loopback server never sees the callback request.
     await page.goto(`http://127.0.0.1:${String(callbackServer.port)}/auth/callback?${fakeQuery}`);
