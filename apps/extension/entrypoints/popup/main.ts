@@ -2,11 +2,31 @@ const status = document.querySelector<HTMLParagraphElement>("#status");
 const inspectButton = document.querySelector<HTMLButtonElement>("#inspect-page");
 const languageSelect = document.querySelector<HTMLSelectElement>("#target-language");
 
+// The synthetic variant is a separate opted-in build whose manifest
+// carries nativeMessaging. The background reports it on ping; the
+// default build never does, and this popup then behaves exactly as
+// before. Synthetic translation is fake companion output only.
+let synthetic = false;
+
 async function loadSettings(): Promise<void> {
   const stored = await browser.storage.local.get("targetLanguage");
   const targetLanguage = stored.targetLanguage;
   if (typeof targetLanguage === "string" && languageSelect) {
     languageSelect.value = targetLanguage;
+  }
+}
+
+async function loadSynthetic(): Promise<void> {
+  try {
+    const reply: { ok?: unknown; synthetic?: unknown } | undefined =
+      await browser.runtime.sendMessage({ type: "glotterfly.ping" });
+    synthetic = reply?.ok === true && reply.synthetic === true;
+  } catch {
+    synthetic = false;
+  }
+  if (synthetic) {
+    if (inspectButton) inspectButton.textContent = "Translate this page (synthetic)";
+    if (status) status.textContent = "Synthetic build. Fake companion only, no sign-in.";
   }
 }
 
@@ -19,6 +39,29 @@ inspectButton?.addEventListener("click", () => {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     if (tab?.id === undefined) {
       if (status) status.textContent = "No active tab is available.";
+      return;
+    }
+
+    if (synthetic) {
+      if (status) status.textContent = "Translating with the fake companion...";
+      try {
+        const reply = await browser.runtime.sendMessage<
+          { type: string; tabId: number; targetLanguage: string },
+          { ok?: unknown; rendered?: unknown } | undefined
+        >({
+          type: "synthetic.translatePage",
+          tabId: tab.id,
+          targetLanguage: languageSelect?.value ?? "fi-FI",
+        });
+        if (status) {
+          status.textContent =
+            reply?.ok === true && typeof reply.rendered === "number"
+              ? `Synthetic translation rendered for ${String(reply.rendered)} blocks.`
+              : "Synthetic translation failed. Nothing was resent.";
+        }
+      } catch {
+        if (status) status.textContent = "Synthetic translation failed. Nothing was resent.";
+      }
       return;
     }
 
@@ -36,3 +79,4 @@ inspectButton?.addEventListener("click", () => {
 });
 
 void loadSettings();
+void loadSynthetic();

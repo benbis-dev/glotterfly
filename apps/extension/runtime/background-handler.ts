@@ -17,12 +17,24 @@ export interface InferenceRequest {
 
 export type RunInference = (request: InferenceRequest) => Promise<{ text: string }>;
 
+export type RunSynthetic = (request: {
+  tabId: number;
+  targetLanguage: string;
+}) => Promise<{ rendered: number }>;
+
 export type RuntimeResponse =
-  | { ok: true; version: string }
+  | { ok: true; version: string; synthetic: boolean }
   | { ok: true; text: string }
+  | { ok: true; rendered: number }
   | {
       ok: false;
-      error: "invalid_message" | "unauthorized_sender" | "auth_required" | "inference_failed";
+      error:
+        | "invalid_message"
+        | "unauthorized_sender"
+        | "auth_required"
+        | "inference_failed"
+        | "synthetic_unavailable"
+        | "synthetic_failed";
     };
 
 /**
@@ -35,6 +47,9 @@ export function createBackgroundHandler(options: {
   version: string;
   extensionId: string;
   runInference: RunInference;
+  // Present only in the opted-in synthetic variant build. Absent in
+  // the default build, where the synthetic pipeline is unreachable.
+  runSynthetic?: RunSynthetic;
 }): (rawMessage: unknown, sender: RuntimeSender) => Promise<RuntimeResponse> {
   return async (rawMessage, sender) => {
     let message;
@@ -45,7 +60,24 @@ export function createBackgroundHandler(options: {
     }
 
     if (message.type === "glotterfly.ping") {
-      return { ok: true, version: options.version };
+      return { ok: true, version: options.version, synthetic: options.runSynthetic !== undefined };
+    }
+    if (message.type === "synthetic.translatePage") {
+      if (!isExtensionPageSender(sender, options.extensionId)) {
+        return { ok: false, error: "unauthorized_sender" };
+      }
+      if (!options.runSynthetic) {
+        return { ok: false, error: "synthetic_unavailable" };
+      }
+      try {
+        const result = await options.runSynthetic({
+          tabId: message.tabId,
+          targetLanguage: message.targetLanguage,
+        });
+        return { ok: true, rendered: result.rendered };
+      } catch {
+        return { ok: false, error: "synthetic_failed" };
+      }
     }
     if (message.type !== "inference.respond") {
       return { ok: false, error: "invalid_message" };
