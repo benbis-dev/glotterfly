@@ -1,0 +1,7 @@
+{
+  "name": "dev.benbis.glotterfly.prototype",
+  "description": "Glotterfly native token broker prototype host (synthetic only)",
+  "path": "__HOST_LAUNCHER_PATH__",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://__EXTENSION_ID__/"]
+}

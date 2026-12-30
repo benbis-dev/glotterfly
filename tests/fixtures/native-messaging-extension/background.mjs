@@ -1,0 +1,75 @@
+/* global chrome */
+// Disposable fixture only. It exercises connectNative against the
+// prototype host with synthetic text. It is never packaged with the
+// product extension, which does not request nativeMessaging.
+const HOST_NAME = "dev.benbis.glotterfly.prototype";
+let port = null;
+let nextId = 0;
+const waiters = new Map();
+
+function connect() {
+  port = chrome.runtime.connectNative(HOST_NAME);
+  port.onMessage.addListener((message) => {
+    const waiter = waiters.get(message.id);
+    if (waiter) waiter(message);
+  });
+  port.onDisconnect.addListener(() => {
+    const error = chrome.runtime.lastError;
+    for (const waiter of waiters.values()) {
+      waiter({
+        event: "error",
+        terminal: "outcome_unknown",
+        code: "port_disconnected",
+        message: error ? error.message : "Native port disconnected.",
+      });
+    }
+    waiters.clear();
+    port = null;
+  });
+}
+
+function send(request, onMessage) {
+  if (!port) connect();
+  nextId += 1;
+  const id = `fixture-${nextId}`;
+  waiters.set(id, (message) => {
+    onMessage(message);
+    if (message.event === "result" || message.event === "error") {
+      waiters.delete(id);
+    }
+  });
+  port.postMessage({ v: 1, id, ...request });
+  return id;
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message.kind === "hello") {
+    send({ op: "hello", client: "glotterfly-fixture", protocol: 1 }, sendResponse);
+    return true;
+  }
+  if (message.kind === "status") {
+    send({ op: "status" }, sendResponse);
+    return true;
+  }
+  if (message.kind === "translate") {
+    const chunks = [];
+    send(
+      {
+        op: "translate",
+        targetLanguage: "fi",
+        segments: [
+          { id: "a", text: "Synthetic fixture text." },
+          { id: "b", text: "Second synthetic segment." },
+        ],
+      },
+      (reply) => {
+        if (reply.event === "chunk") chunks.push(...reply.segments);
+        if (reply.event === "result" || reply.event === "error") {
+          sendResponse({ reply, chunks });
+        }
+      },
+    );
+    return true;
+  }
+  return false;
+});
