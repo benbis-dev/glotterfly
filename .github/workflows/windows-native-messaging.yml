@@ -1,0 +1,46 @@
+name: Windows native messaging witness
+
+# Isolated qualification only. This workflow is separate from CI and
+# release, runs only when the native host, its fixture, or this
+# witness changes, and produces log evidence only: no artifacts, no
+# cache, no secrets, no deployment.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-native-messaging.yml"
+      - "packages/native-host/**"
+      - "tests/fixtures/native-messaging-extension/**"
+      - "tests/windows/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-messaging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  witness:
+    # Free standard public runner. Windows Server 2025 with admin
+    # rights and UAC off does not qualify a clean Windows 11
+    # standard-user install, SmartScreen, a machine without Node, or
+    # signed packaging. It witnesses transport only.
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Require committed lockfile
+        shell: pwsh
+        run: if (-not (Test-Path pnpm-lock.yaml)) { throw "pnpm-lock.yaml missing" }
+      - run: pnpm install --frozen-lockfile
+      - name: Install pinned Playwright Chromium
+        run: pnpm exec playwright install chromium
+      - name: Run Windows native messaging witness
+        run: node tests/windows/native-messaging-witness.mjs

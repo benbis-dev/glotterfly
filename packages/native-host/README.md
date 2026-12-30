@@ -28,3 +28,21 @@ Manual disposable Windows check, Chrome only:
 
 Nothing here is installed on a user's machine by the product, and
 the product extension does not request `nativeMessaging`.
+
+Automated Windows transport witness, not yet run:
+`tests/windows/native-messaging-witness.mjs` is the witness script,
+and the isolated workflow that would run it on a `windows-2025`
+runner is prepared but is not in the repository yet, so no
+automated Windows run has happened and no Windows pass is claimed.
+When that workflow lands, this paragraph must be reconciled with
+it. The witness registers the fixture host per user (HKCU,
+Chromium key) for the exact fixture
+extension ID in Playwright Chromium, drives a real `connectNative`
+port through the candidate `.cmd` launcher, and removes the
+registration again. Playwright Chromium is not Chrome stable (Chrome
+stable removed `--load-extension` in Chrome 137), and a Windows
+Server 2025 runner with admin rights and UAC off does not qualify a
+clean Windows 11 standard-user install, SmartScreen, a machine
+without Node, or signed packaging. The manual Chrome check above is
+still required before any claim that the Windows Chrome path works
+end to end.
