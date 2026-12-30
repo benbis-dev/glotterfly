@@ -1,3 +1,4 @@
+import { SyntheticOAuthFlow, type SyntheticAuthConfig } from "./oauth.ts";
 import {
   HOST_VERSION,
   PROTOCOL_VERSION,
@@ -19,6 +20,14 @@ export interface HostOptions {
    * reports outcome_unknown for anything in flight.
    */
   onFatal?: () => void;
+  /**
+   * Synthetic auth seam, slice 2. Only tests construct a session with
+   * this set; the shipped entrypoint passes nothing, so auth.start and
+   * auth.cancel stay unavailable there. No IPC field can supply or
+   * alter it, and no auth URL, state, code, verifier or token ever
+   * crosses IPC in either direction.
+   */
+  syntheticAuth?: SyntheticAuthConfig;
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -66,18 +75,22 @@ export class NativeHostSession {
   private readonly segmentDelayMs: number;
   private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly onFatal: (() => void) | undefined;
+  private readonly syntheticAuth: SyntheticAuthConfig | undefined;
   private greeted = false;
   private disposed = false;
   private generation = 0;
+  private signedIn = false;
   private readonly seenIds = new Set<string>();
   private readonly completedIds = new Set<string>();
   private inFlight: { id: string; controller: AbortController } | null = null;
+  private authInFlight: { id: string; controller: AbortController } | null = null;
 
   constructor(emit: (message: HostMessage) => void, options: HostOptions = {}) {
     this.emitMessage = emit;
     this.segmentDelayMs = options.segmentDelayMs ?? 25;
     this.sleep = options.sleep ?? defaultSleep;
     this.onFatal = options.onFatal;
+    this.syntheticAuth = options.syntheticAuth;
   }
 
   /** True once the session has failed closed or been disposed. */
@@ -94,8 +107,11 @@ export class NativeHostSession {
     if (this.disposed) return;
     this.disposed = true;
     this.generation += 1;
+    this.signedIn = false;
     this.inFlight?.controller.abort();
     this.inFlight = null;
+    this.authInFlight?.controller.abort("auth_disposed");
+    this.authInFlight = null;
     this.onFatal?.();
   }
 
@@ -167,8 +183,11 @@ export class NativeHostSession {
       this.complete(request.id, {
         protocol: PROTOCOL_VERSION,
         hostVersion: HOST_VERSION,
-        capabilities: ["fake-translate"],
-        signedIn: false,
+        capabilities:
+          this.syntheticAuth === undefined
+            ? ["fake-translate"]
+            : ["fake-translate", "synthetic-auth"],
+        signedIn: this.signedIn,
         generation: this.generation,
       });
       return;
@@ -180,17 +199,30 @@ export class NativeHostSession {
 
     switch (request.op) {
       case "status":
-        this.complete(request.id, { signedIn: false, generation: this.generation });
+        this.complete(request.id, {
+          signedIn: this.signedIn,
+          authPending: this.authInFlight !== null,
+          generation: this.generation,
+        });
         return;
       case "auth.start":
+        await this.startAuth(request.id);
+        return;
       case "auth.cancel":
-        // Reserved shapes only. A real broker constructs and opens the
-        // authorization URL itself; the full URL never returns over IPC.
-        this.fail(request.id, "auth_unavailable", "Sign-in is not available in this prototype.");
+        if (this.syntheticAuth === undefined) {
+          this.fail(request.id, "auth_unavailable", "Sign-in is not available in this prototype.");
+        } else if (this.authInFlight !== null) {
+          this.authInFlight.controller.abort("auth_cancelled");
+          this.complete(request.id, { outcome: "cancelled" });
+        } else {
+          this.complete(request.id, { outcome: "no_pending_auth" });
+        }
         return;
       case "logout":
         this.generation += 1;
+        this.signedIn = false;
         this.inFlight?.controller.abort();
+        this.authInFlight?.controller.abort("auth_logout");
         this.complete(request.id, { signedIn: false, generation: this.generation });
         return;
       case "translate.cancel": {
@@ -208,6 +240,58 @@ export class NativeHostSession {
         await this.translate(request.id, request.targetLanguage, request.segments);
         return;
     }
+  }
+
+  /**
+   * One synthetic sign-in attempt, held in flight until its single
+   * terminal outcome. A second auth.start replaces a pending attempt:
+   * the old listener closes, its state dies with it, and its request
+   * ends cancelled. Only a bounded signed-in flag crosses IPC; the
+   * authorize URL, state, code, verifier and tokens never do.
+   */
+  private async startAuth(id: string): Promise<void> {
+    if (this.syntheticAuth === undefined) {
+      this.fail(id, "auth_unavailable", "Sign-in is not available in this prototype.");
+      return;
+    }
+    this.authInFlight?.controller.abort("auth_replaced");
+    const controller = new AbortController();
+    const attempt = { id, controller };
+    this.authInFlight = attempt;
+    this.signedIn = false;
+    const generation = this.generation;
+    let outcome;
+    try {
+      outcome = await new SyntheticOAuthFlow(this.syntheticAuth).run(controller.signal);
+    } catch {
+      // The flow returns outcomes instead of throwing; anything that
+      // still escapes is an unknown outcome, never a silent retry.
+      outcome = { kind: "outcome_unknown", code: "auth_exchange_unknown" } as const;
+    } finally {
+      if (this.authInFlight === attempt) this.authInFlight = null;
+    }
+    if (this.disposed) return;
+    if (outcome.kind === "completed" && generation === this.generation) {
+      this.signedIn = true;
+      this.complete(id, { signedIn: true, generation: this.generation });
+      return;
+    }
+    const terminal =
+      outcome.kind === "completed"
+        ? "cancelled"
+        : outcome.kind === "cancelled"
+          ? "cancelled"
+          : outcome.kind;
+    const code = outcome.kind === "completed" ? "auth_logout" : outcome.code;
+    this.completedIds.add(id);
+    this.emit({
+      v: 1,
+      id,
+      event: "error",
+      terminal,
+      code,
+      message: "Sign-in was not completed.",
+    });
   }
 
   private async translate(id: string, targetLanguage: string, segments: Segment[]): Promise<void> {
@@ -268,7 +352,12 @@ export class NativeHostSession {
   dispose(): void {
     this.disposed = true;
     this.generation += 1;
+    this.signedIn = false;
     this.inFlight?.controller.abort();
     this.inFlight = null;
+    // Port disconnect, stdin EOF or host death closes any pending
+    // loopback listener with the attempt. Nothing is resent.
+    this.authInFlight?.controller.abort("auth_disposed");
+    this.authInFlight = null;
   }
 }

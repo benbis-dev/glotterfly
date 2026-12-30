@@ -3,6 +3,9 @@
 Candidate TypeScript and Node host for the native token broker in
 `docs/native-token-broker-decision.md`. Synthetic only: fake
 translation, no credentials, no provider calls, no persistence.
+Slice 2 adds a synthetic loopback OAuth flow (`src/oauth.ts`) behind a
+test-only seam; the entrypoint passes no auth configuration, so
+sign-in stays unavailable when the host is run directly.
 
 Run it directly (Node 22.18 or later, type stripping):
 

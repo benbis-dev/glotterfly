@@ -38,7 +38,12 @@ export type HostRequest =
   | { v: 1; id: string; op: "auth.cancel" }
   | { v: 1; id: string; op: "logout" };
 
-export type TerminalState = "completed" | "cancelled" | "failed_before_start" | "outcome_unknown";
+// "failed" is a definitive failure after work started (for example a
+// malformed auth callback). It is distinct from failed_before_start,
+// where nothing was attempted, and from outcome_unknown, where a side
+// effect may or may not have happened and is never retried silently.
+export type TerminalState =
+  "completed" | "cancelled" | "failed" | "failed_before_start" | "outcome_unknown";
 
 export type HostMessage =
   | { v: 1; id: string; event: "result"; terminal: "completed"; [key: string]: unknown }
