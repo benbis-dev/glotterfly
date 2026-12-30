@@ -14,6 +14,7 @@
     "@glotterfly/auth-siwc": "workspace:*",
     "@glotterfly/dom": "workspace:*",
     "@glotterfly/openai-transport": "workspace:*",
+    "@glotterfly/orchestrator": "workspace:*",
     "@glotterfly/protocol": "workspace:*",
     "@glotterfly/translation": "workspace:*"
   },

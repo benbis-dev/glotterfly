@@ -217,6 +217,9 @@ importers:
       '@glotterfly/openai-transport':
         specifier: workspace:*
         version: link:../../packages/openai-transport
+      '@glotterfly/orchestrator':
+        specifier: workspace:*
+        version: link:../../packages/orchestrator
       '@glotterfly/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
