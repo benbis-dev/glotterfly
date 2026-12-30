@@ -293,6 +293,173 @@ async function runPreRenameFenceRecoveryChild(directory: string): Promise<{
   };
 }
 
+interface FencedTicketSnapshot {
+  state: string;
+  revision: number;
+  generation: number;
+  authorityNull: boolean;
+  requiresRelogin: boolean;
+  fence: boolean;
+}
+
+interface FencedTicketResult {
+  mode: string;
+  initialGeneration: number;
+  ticketRevision: number;
+  failedCode: string;
+  simulations: number;
+  afterFailure: FencedTicketSnapshot;
+  oldCommitCode: string;
+  fileUnchanged: boolean;
+  afterOldCommit: FencedTicketSnapshot;
+  beginAfterFailureCode: string;
+  recoveryCode: string;
+  recoveryGeneration: number | null;
+  recoveryOutcome: string | null;
+  afterRecovery: FencedTicketSnapshot;
+  oldCommitAfterRecoveryCode: string;
+  freshGeneration: number;
+  final: FencedTicketSnapshot;
+}
+
+/**
+ * Real child-process witness for a delayed ticket minted before a
+ * durability fence appears. The child signs in, begins a delayed
+ * attempt at revision 1, then the first directory fsync of an
+ * explicit logout or a refresh pending write throws EIO before
+ * any rename, leaving the fence at the ticket revision with
+ * uncertain status. The old ticket must refuse without mutating
+ * the file or clearing the fence, beginning a new attempt must
+ * refuse too, and only fresh immediate sign-in or sign-out
+ * recovers, after which the old ticket is stale and a fresh
+ * ticket commits. No store source is modified.
+ */
+async function runFencedTicketChild(
+  directory: string,
+  mode: "failed-logout-signin" | "failed-logout-signout" | "failed-refresh-signin",
+): Promise<FencedTicketResult> {
+  const fixture = join(directory, "child-fenced-ticket-worker.ts");
+  writeFileSync(
+    fixture,
+    [
+      'import fs from "node:fs";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      'import { join } from "node:path";',
+      `import { SyntheticAccountStore } from ${JSON.stringify(STORE_MODULE_URL)};`,
+      "const [directory, clientId, subject, mode] = process.argv.slice(2);",
+      "const store = new SyntheticAccountStore({ directory, expectedClientId: clientId });",
+      "const identity = { clientId, subject };",
+      "const signedIn = await store.signIn(identity);",
+      "const attempt = await store.beginSignIn();",
+      "let failNextDirectoryFsync = false;",
+      "let simulations = 0;",
+      "const original = fs.fsyncSync;",
+      "fs.fsyncSync = (fd) => {",
+      "  if (failNextDirectoryFsync && fs.fstatSync(fd).isDirectory()) {",
+      "    failNextDirectoryFsync = false;",
+      '    const error = new Error("synthetic EIO");',
+      '    error.code = "EIO";',
+      "    throw error;",
+      "  }",
+      "  return original(fd);",
+      "};",
+      "syncBuiltinESMExports();",
+      "const codeOf = async (run) => {",
+      "  try {",
+      '    return { code: "ok", result: await run() };',
+      "  } catch (error) {",
+      '    return { code: error.code ?? "error", result: null };',
+      "  }",
+      "};",
+      "const snapshot = () => {",
+      "  const status = store.status();",
+      "  return {",
+      "    state: status.state,",
+      "    revision: status.revision,",
+      "    generation: status.generation,",
+      "    authorityNull: status.authority === null,",
+      "    requiresRelogin: status.requiresRelogin,",
+      '    fence: fs.existsSync(join(directory, "synthetic-account-store.uncertain")),',
+      "  };",
+      "};",
+      "failNextDirectoryFsync = true;",
+      'const failed = mode.startsWith("failed-logout")',
+      "  ? await codeOf(() => store.signOut())",
+      "  : await codeOf(() =>",
+      "      store.refresh(signedIn.authority, async () => {",
+      "        simulations += 1;",
+      '        return "ok";',
+      "      }),",
+      "    );",
+      "failNextDirectoryFsync = false;",
+      "const afterFailure = snapshot();",
+      'const fileBefore = fs.readFileSync(join(directory, "synthetic-account-store.json"), "utf8");',
+      "const oldCommit = await codeOf(() => store.commitSignIn(identity, attempt));",
+      'const fileAfter = fs.readFileSync(join(directory, "synthetic-account-store.json"), "utf8");',
+      "const afterOldCommit = snapshot();",
+      "const beginAfterFailure = await codeOf(() => store.beginSignIn());",
+      'const recovery = mode.endsWith("signout")',
+      "  ? await codeOf(() => store.signOut())",
+      "  : await codeOf(() => store.signIn(identity));",
+      "const afterRecovery = snapshot();",
+      "const oldCommitAfterRecovery = await codeOf(() => store.commitSignIn(identity, attempt));",
+      "const freshAttempt = await store.beginSignIn();",
+      "const fresh = await store.commitSignIn(identity, freshAttempt);",
+      "fs.fsyncSync = original;",
+      "syncBuiltinESMExports();",
+      "fs.writeFileSync(",
+      '  join(directory, "child-result.json"),',
+      "  JSON.stringify({",
+      "    mode,",
+      "    initialGeneration: signedIn.generation,",
+      "    ticketRevision: attempt.revision,",
+      "    failedCode: failed.code,",
+      "    simulations,",
+      "    afterFailure,",
+      "    oldCommitCode: oldCommit.code,",
+      "    fileUnchanged: fileBefore === fileAfter,",
+      "    afterOldCommit,",
+      "    beginAfterFailureCode: beginAfterFailure.code,",
+      "    recoveryCode: recovery.code,",
+      "    recoveryGeneration: recovery.result?.generation ?? null,",
+      "    recoveryOutcome: recovery.result?.outcome ?? null,",
+      "    afterRecovery,",
+      "    oldCommitAfterRecoveryCode: oldCommitAfterRecovery.code,",
+      "    freshGeneration: fresh.generation,",
+      "    final: snapshot(),",
+      "  }),",
+      '  "utf8",',
+      ");",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const child = spawn(process.execPath, [fixture, directory, CLIENT, SUBJECT_A, mode], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.push(child);
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const code = await Promise.race([
+    new Promise<number | null>((resolve) => {
+      child.on("exit", (exitCode) => {
+        resolve(exitCode);
+      });
+    }),
+    new Promise<null>((resolve) => {
+      setTimeout(() => {
+        resolve(null);
+      }, 10_000);
+    }),
+  ]);
+  expect(code, stderr).toBe(0);
+  return JSON.parse(
+    readFileSync(join(directory, "child-result.json"), "utf8"),
+  ) as FencedTicketResult;
+}
+
 afterEach(() => {
   for (const child of children.splice(0)) {
     if (child.exitCode === null) child.kill("SIGKILL");
@@ -557,6 +724,172 @@ describe("synthetic account store", () => {
     const signedIn = await absent.commitSignIn(identity, resetAttempt);
     expect(signedIn.generation).toBe(1);
     expect(absent.status().state).toBe("signed_in");
+  });
+
+  it("never lets a ticket minted before a durability fence clear failed logout or refresh state", async () => {
+    // Transition matrix, fenced cells: a ticket begun before a
+    // failed logout or a failed refresh pending write, where the
+    // first directory fsync throws EIO before any rename, stays
+    // at the ticket revision under the fence. The old ticket and
+    // a new begin both refuse with no mutation; recovery is only
+    // a fresh immediate sign-in or sign-out, after which the old
+    // ticket is stale and a fresh ticket commits.
+    const modes = [
+      "failed-logout-signin",
+      "failed-logout-signout",
+      "failed-refresh-signin",
+    ] as const;
+    for (const mode of modes) {
+      const dir = tempDir();
+      const result = await runFencedTicketChild(dir, mode);
+      expect(result, mode).toMatchObject({
+        mode,
+        initialGeneration: 1,
+        ticketRevision: 1,
+        failedCode: "store_write_unknown",
+        simulations: 0,
+        oldCommitCode: "requires_relogin",
+        fileUnchanged: true,
+        beginAfterFailureCode: "requires_relogin",
+        recoveryCode: "ok",
+        recoveryGeneration: 2,
+        oldCommitAfterRecoveryCode: "stale_revision",
+        freshGeneration: 3,
+      });
+      expect(result.afterFailure, mode).toEqual({
+        state: "uncertain_requires_relogin",
+        revision: 1,
+        generation: 1,
+        authorityNull: true,
+        requiresRelogin: true,
+        fence: true,
+      });
+      expect(result.afterOldCommit, mode).toEqual(result.afterFailure);
+      if (mode === "failed-logout-signout") {
+        expect(result.recoveryOutcome, mode).toBe("cleared");
+        expect(result.afterRecovery, mode).toEqual({
+          state: "signed_out",
+          revision: 3,
+          generation: 0,
+          authorityNull: true,
+          requiresRelogin: false,
+          fence: false,
+        });
+      } else {
+        expect(result.afterRecovery, mode).toEqual({
+          state: "signed_in",
+          revision: 2,
+          generation: 2,
+          authorityNull: false,
+          requiresRelogin: false,
+          fence: false,
+        });
+      }
+      expect(result.final, mode).toMatchObject({
+        state: "signed_in",
+        generation: 3,
+        fence: false,
+      });
+    }
+  });
+
+  it("fences delayed tickets across settled logout and refresh transitions", async () => {
+    const identity = { clientId: CLIENT, subject: SUBJECT_A };
+
+    // Successful logout: the ticket begun before it is stale, a
+    // fresh ticket begun after it commits, and the old ticket
+    // stays stale after that recovery commit.
+    {
+      const store = makeStore(tempDir());
+      await store.signIn(identity);
+      const attempt = await store.beginSignIn();
+      await store.signOut();
+      await expect(store.commitSignIn(identity, attempt)).rejects.toMatchObject({
+        code: "stale_revision",
+      });
+      expect(store.status().state).toBe("signed_out");
+      const fresh = await store.beginSignIn();
+      expect((await store.commitSignIn(identity, fresh)).generation).toBe(3);
+      await expect(store.commitSignIn(identity, attempt)).rejects.toMatchObject({
+        code: "stale_revision",
+      });
+    }
+
+    // Successful and revoked refresh: each advances the revision,
+    // so the ticket begun before it is stale and a fresh ticket
+    // begun after it commits the next generation.
+    for (const outcome of ["ok", "revoked"] as const) {
+      const store = makeStore(tempDir());
+      const signedIn = await store.signIn(identity);
+      const attempt = await store.beginSignIn();
+      await store.refresh(signedIn.authority, () => Promise.resolve(outcome));
+      await expect(store.commitSignIn(identity, attempt), outcome).rejects.toMatchObject({
+        code: "stale_revision",
+      });
+      expect(store.status().generation, outcome).toBe(outcome === "ok" ? 2 : 0);
+      const fresh = await store.beginSignIn();
+      expect((await store.commitSignIn(identity, fresh)).generation, outcome).toBe(3);
+    }
+
+    // Unknown and cancelled refresh settle uncertain with no
+    // fence: the ticket begun before the refresh is stale, and
+    // a fresh attempt begun after the settled uncertainty is
+    // the recovery commit.
+    for (const outcome of ["unknown", "cancelled"] as const) {
+      const dir = tempDir();
+      const store = makeStore(dir);
+      const signedIn = await store.signIn(identity);
+      const attempt = await store.beginSignIn();
+      if (outcome === "unknown") {
+        await store.refresh(signedIn.authority, () => Promise.resolve("unknown"));
+      } else {
+        const controller = new AbortController();
+        const pending = store.refresh(
+          signedIn.authority,
+          (signal) =>
+            new Promise<"ok">((_resolve, reject) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  reject(new Error("aborted"));
+                },
+                { once: true },
+              );
+            }),
+          { signal: controller.signal },
+        );
+        await waitFor(() => storeFile(dir)["pendingOperation"] !== null);
+        controller.abort();
+        await expect(pending).resolves.toMatchObject({ outcome: "cancelled" });
+      }
+      expect(store.status(), outcome).toMatchObject({
+        state: "uncertain_requires_relogin",
+        authority: null,
+      });
+      expect(readdirSync(dir), outcome).not.toContain("synthetic-account-store.uncertain");
+      await expect(store.commitSignIn(identity, attempt), outcome).rejects.toMatchObject({
+        code: "stale_revision",
+      });
+      const fresh = await store.beginSignIn();
+      expect((await store.commitSignIn(identity, fresh)).generation, outcome).toBe(3);
+      expect(store.status().state, outcome).toBe("signed_in");
+    }
+
+    // Reset to an absent store: the old ticket cannot commit
+    // into it, and a fresh begin and commit after reset works.
+    {
+      const dir = tempDir();
+      const store = makeStore(dir);
+      await store.signIn(identity);
+      const attempt = await store.beginSignIn();
+      rmSync(dir, { recursive: true, force: true });
+      await expect(store.commitSignIn(identity, attempt)).rejects.toMatchObject({
+        code: "stale_revision",
+      });
+      expect(store.status()).toMatchObject({ state: "signed_out", hostBound: false });
+      const fresh = await store.beginSignIn();
+      expect((await store.commitSignIn(identity, fresh)).generation).toBe(1);
+    }
   });
 
   it("settles cancelled when cancellation lands after the refresh step settles", async () => {

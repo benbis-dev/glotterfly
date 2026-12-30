@@ -64,9 +64,11 @@ import { boundedAwait } from "./oauth.ts";
 // leave a reopened store exposing the renamed generation as usable
 // authority: the fence was durable before the rename and stays
 // until a later write commits durably. A crash mid-write likewise
-// leaves the fence and fails closed. Recovery is a fresh sign-in
-// or a sign-out, each of which clears the fence only after its own
-// durable commit; deleting the disposable directory also resets.
+// leaves the fence and fails closed. Recovery is a fresh
+// immediate sign-in or a sign-out, each of which clears the fence
+// only after its own durable commit; a delayed sign-in ticket
+// minted before the fence appeared is not recovery and can never
+// clear it. Deleting the disposable directory also resets.
 
 export const SYNTHETIC_STORE_FILENAME = "synthetic-account-store.json";
 const LOCK_FILENAME = "synthetic-account-store.lock";
@@ -209,7 +211,8 @@ export interface SyntheticSignInResult {
  * identity: beginSignIn creates and durably writes the signed-out
  * store first when none exists, so a ticket never carries the null
  * epoch or revision 0 of an absent store. commitSignIn requires
- * this whole ticket and matches both fields exactly, so a logout,
+ * this whole ticket, matches both fields exactly and refuses
+ * while a durability fence is present, so a logout,
  * a reset that recreates the directory, or a new installation that
  * reaches the same revision can never satisfy a ticket minted
  * under the previous state. There is no partial-ticket form.
@@ -541,7 +544,9 @@ export class SyntheticAccountStore {
       // fsync settling, or a writer died mid-write. The visible
       // file, including any next-generation active record in it, is
       // not a durable commit and exposes no authority. Only a fresh
-      // sign-in or a sign-out that commits durably clears this.
+      // immediate sign-in or a sign-out that commits durably
+      // clears this; a delayed ticket minted before the fence
+      // appeared does not.
       const activeAccount = state?.activeAccount ?? null;
       const active =
         activeAccount === null
@@ -690,7 +695,12 @@ export class SyntheticAccountStore {
    * absent), and either makes this commit stale instead of
    * resurrecting a session. A partial, null-epoch or otherwise
    * malformed ticket is refused the same way; there is no
-   * optional-field form that skips either check.
+   * optional-field form that skips either check. While a
+   * durability fence is present this commit also refuses, even
+   * when the ticket still matches: a failed logout or refresh
+   * write can leave the fence at the ticket revision, and only
+   * a fresh immediate signIn or signOut recovers that state,
+   * never a ticket minted before the fence appeared.
    */
   async commitSignIn(
     identity: SyntheticValidatedIdentity,
@@ -729,6 +739,14 @@ export class SyntheticAccountStore {
     }
     return this.withLock(signal, () => {
       const existing = this.readState();
+      if (attempt !== null && this.isFenced()) {
+        // The visible state is not a settled commit. A delayed
+        // ticket minted before the fence appeared must not clear
+        // it as if it were fresh recovery, even when a failed
+        // write left the revision exactly where the ticket
+        // expects it. No mutation happens on this refusal.
+        throw new SyntheticAccountStoreError("requires_relogin");
+      }
       const attemptMatches =
         attempt === null ||
         (existing !== null &&
