@@ -1109,14 +1109,21 @@ export class SyntheticAccountStore {
    * durable before the rename can be. An already present fence is
    * a previous unknown write awaiting recovery; this write is the
    * recovery, so it proceeds and removes the fence only after its
-   * own durable commit.
+   * own durable commit. The existing fence entry may itself not be
+   * durable yet, if the write that created it failed at its
+   * directory fsync, so resync the directory before the rename:
+   * a repeated failure stops here with no rename, instead of
+   * landing a visible record ahead of a durable fence.
    */
   private createFence(): void {
     let fd: number;
     try {
       fd = openSync(this.fencePath, "wx", 0o600);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        this.fsyncDirectory();
+        return;
+      }
       throw new SyntheticAccountStoreError("store_write_failed");
     }
     try {

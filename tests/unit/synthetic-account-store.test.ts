@@ -177,6 +177,122 @@ async function runPostRenameDurabilityChild(
   };
 }
 
+interface FenceRecoveryAttempt {
+  outcome: string;
+  generation: number | null;
+  events: string[];
+  fence: boolean;
+  storeFile: boolean;
+}
+
+/**
+ * Real child-process witness for a pre-rename fence durability
+ * failure. The first sign-in on an absent store creates the fence
+ * but its directory fsync throws EIO, leaving a visible fence and
+ * no state file. A recovery sign-in under the same failure must
+ * resync the directory for that existing fence and fail before any
+ * rename, because the fence entry itself may not be durable yet.
+ * Once directory fsync is healthy, recovery order is directory
+ * fsync, rename, directory fsync. No store source is modified.
+ */
+async function runPreRenameFenceRecoveryChild(directory: string): Promise<{
+  first: FenceRecoveryAttempt;
+  repeated: FenceRecoveryAttempt;
+  healthy: FenceRecoveryAttempt;
+  status: string;
+}> {
+  const fixture = join(directory, "child-fence-recovery-worker.ts");
+  writeFileSync(
+    fixture,
+    [
+      'import fs from "node:fs";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      'import { join } from "node:path";',
+      `import { SyntheticAccountStore } from ${JSON.stringify(STORE_MODULE_URL)};`,
+      "const [directory, clientId, subject] = process.argv.slice(2);",
+      "const store = new SyntheticAccountStore({ directory, expectedClientId: clientId });",
+      "let failDirectoryFsync = true;",
+      "let events = [];",
+      "const originalFsync = fs.fsyncSync;",
+      "const originalRename = fs.renameSync;",
+      "fs.fsyncSync = (fd) => {",
+      "  if (fs.fstatSync(fd).isDirectory()) {",
+      "    if (failDirectoryFsync) {",
+      '      events.push("dir-fsync-eio");',
+      '      const error = new Error("synthetic EIO");',
+      '      error.code = "EIO";',
+      "      throw error;",
+      "    }",
+      '    events.push("dir-fsync-ok");',
+      "  }",
+      "  return originalFsync(fd);",
+      "};",
+      "fs.renameSync = (from, to) => {",
+      '  events.push("rename");',
+      "  return originalRename(from, to);",
+      "};",
+      "syncBuiltinESMExports();",
+      "const attempt = async () => {",
+      "  events = [];",
+      "  const snapshot = (outcome, generation) => ({",
+      "    outcome,",
+      "    generation,",
+      "    events,",
+      '    fence: fs.existsSync(join(directory, "synthetic-account-store.uncertain")),',
+      '    storeFile: fs.existsSync(join(directory, "synthetic-account-store.json")),',
+      "  });",
+      "  try {",
+      "    const result = await store.signIn({ clientId, subject });",
+      '    return snapshot("signed_in", result.generation);',
+      "  } catch (error) {",
+      '    return snapshot(error.code ?? "error", null);',
+      "  }",
+      "};",
+      "const first = await attempt();",
+      "const repeated = await attempt();",
+      "failDirectoryFsync = false;",
+      "const healthy = await attempt();",
+      "fs.fsyncSync = originalFsync;",
+      "fs.renameSync = originalRename;",
+      "syncBuiltinESMExports();",
+      "fs.writeFileSync(",
+      '  join(directory, "child-result.json"),',
+      "  JSON.stringify({ first, repeated, healthy, status: store.status().state }),",
+      '  "utf8",',
+      ");",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const child = spawn(process.execPath, [fixture, directory, CLIENT, SUBJECT_A], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.push(child);
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const code = await Promise.race([
+    new Promise<number | null>((resolve) => {
+      child.on("exit", (exitCode) => {
+        resolve(exitCode);
+      });
+    }),
+    new Promise<null>((resolve) => {
+      setTimeout(() => {
+        resolve(null);
+      }, 10_000);
+    }),
+  ]);
+  expect(code, stderr).toBe(0);
+  return JSON.parse(readFileSync(join(directory, "child-result.json"), "utf8")) as {
+    first: FenceRecoveryAttempt;
+    repeated: FenceRecoveryAttempt;
+    healthy: FenceRecoveryAttempt;
+    status: string;
+  };
+}
+
 afterEach(() => {
   for (const child of children.splice(0)) {
     if (child.exitCode === null) child.kill("SIGKILL");
@@ -741,6 +857,50 @@ describe("synthetic account store", () => {
     const signedInAgain = await fencedStore.signIn({ clientId: CLIENT, subject: SUBJECT_A });
     expect(signedInAgain.generation).toBe(4);
     expect(fencedStore.status().state).toBe("signed_in");
+  });
+
+  it("resyncs an existing fence before a recovery rename", async () => {
+    // Directory fsync is unavailable on Windows through Node, the
+    // documented platform limitation; this witness needs the real
+    // pre-rename directory fsync to fail.
+    if (process.platform === "win32") return;
+
+    const dir = tempDir();
+    const result = await runPreRenameFenceRecoveryChild(dir);
+    // The first failure leaves a visible fence and no state. The
+    // repeated failure must stop at resyncing that fence entry,
+    // with no rename and still no state file, so a visible active
+    // record can never land ahead of a durable fence. Healthy
+    // recovery syncs the fence, renames, then syncs again.
+    expect(result).toEqual({
+      first: {
+        outcome: "store_write_unknown",
+        generation: null,
+        events: ["dir-fsync-eio"],
+        fence: true,
+        storeFile: false,
+      },
+      repeated: {
+        outcome: "store_write_unknown",
+        generation: null,
+        events: ["dir-fsync-eio"],
+        fence: true,
+        storeFile: false,
+      },
+      healthy: {
+        outcome: "signed_in",
+        generation: 1,
+        events: ["dir-fsync-ok", "rename", "dir-fsync-ok"],
+        fence: false,
+        storeFile: true,
+      },
+      status: "signed_in",
+    });
+    expect(makeStore(dir).status()).toMatchObject({
+      state: "signed_in",
+      signedIn: true,
+      generation: 1,
+    });
   });
 
   it("serialises writers with a bounded lock and bounded cancellation while waiting", async () => {
