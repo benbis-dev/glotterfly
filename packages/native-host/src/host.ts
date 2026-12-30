@@ -12,6 +12,13 @@ export interface HostOptions {
   /** Artificial per-segment delay so cancellation is witnessable. Fake only. */
   segmentDelayMs?: number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /**
+   * Called once when the session fails closed (duplicate request id,
+   * unidentifiable request, or an emit failure such as a full output
+   * queue). The entrypoint exits so the peer sees a disconnect and
+   * reports outcome_unknown for anything in flight.
+   */
+  onFatal?: () => void;
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -32,7 +39,14 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-const MAX_REMEMBERED_IDS = 128;
+/**
+ * Whole-session request bound. Replay protection is never evicted:
+ * ids are remembered for the life of the session, and once this many
+ * distinct ids have been seen, the session fails closed instead of
+ * pushing an old id out of memory. A port
+ * that needs more work reconnects and starts a fresh session.
+ */
+export const MAX_SESSION_REQUESTS = 128;
 
 /**
  * One host session, meaning one connectNative port. Chrome starts one
@@ -48,9 +62,10 @@ const MAX_REMEMBERED_IDS = 128;
  * credential exists and is deliberately not faked here.
  */
 export class NativeHostSession {
-  private readonly emit: (message: HostMessage) => void;
+  private readonly emitMessage: (message: HostMessage) => void;
   private readonly segmentDelayMs: number;
   private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+  private readonly onFatal: (() => void) | undefined;
   private greeted = false;
   private disposed = false;
   private generation = 0;
@@ -59,37 +74,82 @@ export class NativeHostSession {
   private inFlight: { id: string; controller: AbortController } | null = null;
 
   constructor(emit: (message: HostMessage) => void, options: HostOptions = {}) {
-    this.emit = emit;
+    this.emitMessage = emit;
     this.segmentDelayMs = options.segmentDelayMs ?? 25;
     this.sleep = options.sleep ?? defaultSleep;
+    this.onFatal = options.onFatal;
   }
 
-  private remember(set: Set<string>, id: string): void {
-    set.add(id);
-    if (set.size > MAX_REMEMBERED_IDS) {
-      const oldest: string | undefined = set.values().next().value;
-      if (oldest !== undefined) set.delete(oldest);
+  /** True once the session has failed closed or been disposed. */
+  get closed(): boolean {
+    return this.disposed;
+  }
+
+  /**
+   * Fail closed: cancel in-flight work, emit nothing further, and let
+   * the entrypoint drop the connection. The peer reports
+   * outcome_unknown for anything in flight, which stays truthful.
+   */
+  private fatal(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.generation += 1;
+    this.inFlight?.controller.abort();
+    this.inFlight = null;
+    this.onFatal?.();
+  }
+
+  private emit(message: HostMessage): void {
+    try {
+      this.emitMessage(message);
+    } catch (error) {
+      // Encoding or queue failure at the wire boundary. Fail closed
+      // before rethrowing so no later request is handled on a session
+      // whose output is broken.
+      this.fatal();
+      throw error;
     }
   }
 
   private fail(id: string, code: string, message: string): void {
-    this.remember(this.completedIds, id);
+    this.completedIds.add(id);
     this.emit({ v: 1, id, event: "error", terminal: "failed_before_start", code, message });
   }
 
   private complete(id: string, fields: Record<string, unknown>): void {
-    this.remember(this.completedIds, id);
+    this.completedIds.add(id);
     this.emit({ v: 1, id, event: "result", terminal: "completed", ...fields });
   }
 
-  /** Handle one parsed JSON value from the wire. Never throws. */
+  /**
+   * Handle one parsed JSON value from the wire. Throws only when
+   * emitting fails, after failing the session closed; the entrypoint
+   * treats that as fatal and drops the connection.
+   */
   async handle(input: unknown): Promise<void> {
     if (this.disposed) return;
+    // Identity first, before parsing: a malformed replay of a seen id
+    // is still a duplicate, and a request with no usable id cannot be
+    // given a terminal state without inventing one. Both fail closed
+    // with no terminal emitted, so an id never carries two terminals
+    // and a waiter can never discard the real outcome.
+    const id = extractRequestId(input);
+    if (id === "unknown" || this.seenIds.has(id)) {
+      this.fatal();
+      return;
+    }
+    if (this.seenIds.size >= MAX_SESSION_REQUESTS) {
+      // Past the whole-session bound. Fail closed rather than evict
+      // replay protection or remember unbounded new ids; the peer
+      // reconnects for a fresh session.
+      this.fatal();
+      return;
+    }
+    this.seenIds.add(id);
     let request;
     try {
       request = parseHostRequest(input);
     } catch (error) {
-      const id = extractRequestId(input);
       if (error instanceof ProtocolError) {
         this.fail(id, error.code, error.message);
       } else {
@@ -97,20 +157,6 @@ export class NativeHostSession {
       }
       return;
     }
-    if (this.seenIds.has(request.id)) {
-      // A duplicate id gets its own terminal error under that id; the
-      // original request keeps its exactly-one terminal state.
-      this.emit({
-        v: 1,
-        id: request.id,
-        event: "error",
-        terminal: "failed_before_start",
-        code: "duplicate_request_id",
-        message: "Request id was already used in this session.",
-      });
-      return;
-    }
-    this.remember(this.seenIds, request.id);
 
     if (request.op === "hello") {
       if (request.protocol !== PROTOCOL_VERSION) {
@@ -178,7 +224,7 @@ export class NativeHostSession {
         await this.sleep(this.segmentDelayMs, controller.signal);
         if (this.disposed) return;
         if (generation !== this.generation) {
-          this.remember(this.completedIds, id);
+          this.completedIds.add(id);
           this.emit({
             v: 1,
             id,
@@ -203,7 +249,7 @@ export class NativeHostSession {
     } catch {
       // Abort is the only expected failure of the fake translator.
       if (this.disposed) return;
-      this.remember(this.completedIds, id);
+      this.completedIds.add(id);
       this.emit({
         v: 1,
         id,

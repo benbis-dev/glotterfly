@@ -106,21 +106,37 @@ PC, deployment and release.
 Automated here: framing round-trip, oversize and truncated frames
 refused, invalid JSON refused, hello required, version mismatch
 refused, caller-supplied URL refused, unknown operation refused,
-non-canonical language refused, oversize batches and duplicate
-segment IDs refused, sequenced fake translation with one terminal
-result, cancel mid-flight with outcome reporting, second concurrent
-translation refused, duplicate request IDs refused, auth reserved
-and unavailable, logout generation bump, dispose emits nothing
-further.
+non-canonical language refused, a huge unexpected field answered
+with small fixed error text, oversize batches and duplicate segment
+IDs refused, sequenced fake translation with one terminal result,
+cancel mid-flight with outcome reporting, second concurrent
+translation refused, duplicate request IDs (including malformed
+replays and duplicates during flight) fail the session closed with
+no second terminal, replay protection is never evicted at the
+128-request whole-session bound, queued output for a nonreading
+peer is byte-bounded and fails closed, auth reserved and
+unavailable, logout generation bump, dispose emits nothing further.
 
-Manual, in a disposable Windows Chrome profile, before any claim that
-native messaging works end to end: record the fixture extension ID,
-register per-user with that exact ID, hello and status succeed, fake
-translation returns both segments, host killed mid-request surfaces
+Witnessed on Linux Chromium with the disposable fixture and an
+isolated profile and home: hello, status and fake translation over
+a real `connectNative` port, cancel mid-flight, huge-field refusal,
+duplicate-ID disconnect, host killed mid-request with no terminal
+and no silent resend, reconnect for hello and status only, worker
+stop with host exit and restart reconnect, wrong-extension refusal
+by `allowed_origins`, wrong caller origin refused, and clean
+removal of the registration. That is portable evidence only.
+
+Manual, in a disposable Windows Chrome profile, before any claim
+that the Windows path works end to end: record the fixture
+extension ID, register per-user (HKCU) with that exact ID through
+the `.cmd` launcher, hello and status succeed, fake translation
+returns both segments, host killed mid-request surfaces
 `outcome_unknown` in the fixture with no silent resend, worker
 restart reconnects for status only, second host instance behaviour
-observed, clean removal of registration verified. This slice does
-not claim that run has happened.
+observed, clean removal of registration verified. Signed
+packaging, SmartScreen reputation and store extension ID stability
+are also unexercised. This slice does not claim that run has
+happened.
 
 ## Next gates
 

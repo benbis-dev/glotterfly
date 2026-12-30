@@ -4,12 +4,32 @@
 // product extension, which does not request nativeMessaging.
 const HOST_NAME = "dev.benbis.glotterfly.prototype";
 let port = null;
+let ready = false;
+let queue = [];
 let nextId = 0;
 const waiters = new Map();
 
 function connect() {
+  ready = false;
+  queue = [];
   port = chrome.runtime.connectNative(HOST_NAME);
+  nextId += 1;
+  const helloId = `fixture-hello-${nextId}`;
   port.onMessage.addListener((message) => {
+    if (message.id === helloId) {
+      // Every fresh port, including after a worker restart, handshakes
+      // before any queued request is sent. Nothing is resent from a
+      // previous port; queued requests belong to this port only.
+      if (message.event === "result") {
+        ready = true;
+        const pending = queue;
+        queue = [];
+        for (const queued of pending) port.postMessage(queued);
+      } else {
+        port.disconnect();
+      }
+      return;
+    }
     const waiter = waiters.get(message.id);
     if (waiter) waiter(message);
   });
@@ -24,7 +44,16 @@ function connect() {
       });
     }
     waiters.clear();
+    queue = [];
+    ready = false;
     port = null;
+  });
+  port.postMessage({
+    v: 1,
+    id: helloId,
+    op: "hello",
+    client: "glotterfly-fixture",
+    protocol: 1,
   });
 }
 
@@ -38,7 +67,12 @@ function send(request, onMessage) {
       waiters.delete(id);
     }
   });
-  port.postMessage({ v: 1, id, ...request });
+  const message = { v: 1, id, ...request };
+  if (ready) {
+    port.postMessage(message);
+  } else {
+    queue.push(message);
+  }
   return id;
 }
 

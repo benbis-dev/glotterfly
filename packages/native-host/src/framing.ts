@@ -14,6 +14,53 @@ export function encodeFrame(message: unknown): Buffer {
   return Buffer.concat([header, body]);
 }
 
+/** Ceiling on framed bytes handed to the sink but not yet flushed. */
+export const MAX_QUEUED_OUTPUT_BYTES = 4 * MAX_FRAME_BYTES;
+
+export interface FrameSink {
+  write(chunk: Buffer, callback: (error?: Error | null) => void): boolean;
+}
+
+/**
+ * Bounded outbound queue at the wire boundary. Each frame is already
+ * size-bounded, but a peer that stops reading must not let queued
+ * output grow without limit: once unflushed bytes would pass the
+ * ceiling, writing fails closed with a ProtocolError instead of
+ * queueing more. The caller treats that as fatal for the session, so
+ * in-flight work surfaces as outcome_unknown at the peer, never as a
+ * silently dropped terminal.
+ */
+export class BoundedFrameWriter {
+  private readonly sink: FrameSink;
+  private readonly maxQueuedBytes: number;
+  private queuedBytes = 0;
+
+  constructor(sink: FrameSink, maxQueuedBytes: number = MAX_QUEUED_OUTPUT_BYTES) {
+    this.sink = sink;
+    this.maxQueuedBytes = maxQueuedBytes;
+  }
+
+  get pendingBytes(): number {
+    return this.queuedBytes;
+  }
+
+  write(message: unknown): void {
+    const frame = encodeFrame(message);
+    if (this.queuedBytes + frame.length > this.maxQueuedBytes) {
+      throw new ProtocolError("output_queue_full", "Outbound queue exceeds the prototype bound.");
+    }
+    this.queuedBytes += frame.length;
+    try {
+      this.sink.write(frame, () => {
+        this.queuedBytes -= frame.length;
+      });
+    } catch (error) {
+      this.queuedBytes -= frame.length;
+      throw error;
+    }
+  }
+}
+
 export class FrameDecoder {
   private buffer: Buffer = Buffer.alloc(0);
 

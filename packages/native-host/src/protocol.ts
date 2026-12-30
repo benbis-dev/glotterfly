@@ -67,7 +67,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function exactKeys(record: Record<string, unknown>, allowed: readonly string[]): void {
   for (const key of Object.keys(record)) {
     if (!allowed.includes(key)) {
-      throw new ProtocolError("unexpected_field", `Unexpected field: ${key}`);
+      // Fixed small text. Never reflect the field name: an in-bound
+      // request can carry a near-frame-size key, and echoing it would
+      // push the error frame past the outbound bound.
+      throw new ProtocolError("unexpected_field", "Unexpected field.");
     }
   }
 }
