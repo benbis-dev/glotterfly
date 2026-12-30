@@ -290,6 +290,118 @@ The synthetic variant must never be shipped as the product
 extension; a release artifact check for the fake capability and the
 synthetic name remains required before any distribution.
 
+## Slice 4 scope: synthetic account store and cross-process locking
+
+Slice 4 adds a source-only synthetic prototype of the native account
+store and cross-process session locking in
+`packages/native-host/src/synthetic-account-store.ts`, behind the
+clearly named synthetic entrypoint
+`packages/native-host/src/synthetic-main.ts`. The shipped entrypoint
+`main.ts` passes no store, reads no synthetic configuration and is
+unchanged in behaviour: sign-in and refresh stay unavailable there,
+the launcher and host manifest still name `main.ts` only, and the
+product extension still does not request `nativeMessaging`. No real
+sign-in, token, provider, account, installer, persistent production
+configuration, spending, publication or release is involved.
+
+Included:
+
+- Stable opaque synthetic host identity, created once under the lock
+  on first sign-in and preserved across sign-out and host restart.
+  Deleting the disposable store directory is the only reset, and it
+  creates a new identity rather than reopening the old one.
+- Exact issued-client binding plus validated subject as the account
+  key. Email and display identity are never account keys, never
+  stored and never cross IPC; the synthetic entrypoint deliberately does
+  not read a fixture email value so tests can witness
+  two accounts with the same email staying separate. A different
+  client, even with the same subject, fails closed and leaves every
+  record byte-identical. When the slice 2 OAuth flow is configured,
+  the subject it validated cryptographically is bound host-side;
+  subject, client and host identity never cross IPC.
+- Separate bounded account records with one active session.
+  Switching accounts signs the previous one out locally with a
+  generation bump. Session authority is generation-bound and held
+  only in host memory; every sign-in, refresh commit, sign-out and
+  revocation increments the generation, so stale authority can never
+  refresh or commit again, including after restart or in another
+  host process. Sign-in commits are also bound to the store revision
+  observed when the attempt started, so a logout landing in between
+  makes the commit stale instead of resurrecting a session.
+- Explicitly synthetic disposable backing-store seam: a plaintext
+  JSON fixture in a host-side configured directory, containing only
+  the synthetic host identity, client binding, synthetic subjects,
+  generation counters and operation state. It must never hold a real
+  token or real-token-like value, and it provides no operating
+  system protection. There is no plaintext product fallback and no
+  default-mode change. The secure backend remains unknown and
+  unqualified.
+- Bounded process-shared lock with atomic durable update. The lock is
+  an exclusive-create lock file with a bounded, cancellable wait; it
+  is never stolen, aged out or broken by timeout, PID or heartbeat
+  guesses. Updates write a fresh temporary file in the same
+  directory, fsync it, rename over the store file and fsync the
+  directory where the platform allows. Refresh records a durable
+  pending-operation intent before the simulated provider step and
+  holds the lock across it, so the step runs at most once per
+  generation. Sign-out records intent before the local clear commits
+  and reports only what happened: cleared, already signed out,
+  cleared uncertain state, or outcome unknown when the clear cannot
+  be confirmed. Local clear makes no provider revocation claim;
+  simulated revocation during refresh clears locally and completes
+  truthfully. Unknown, cancelled and timed-out refresh outcomes
+  settle the account uncertain and require a fresh sign-in; revoked
+  or stale authority is never reopened, only replaced by a fresh
+  sign-in at a new generation.
+- Fail-closed state handling. Malformed, partial, oversize,
+  symlinked, duplicate-account, dangling-active or
+  client-mismatched state reads as unavailable, never as signed in,
+  and is never overwritten or repaired by guessing. Partial
+  temporary files are ignored by readers and cleaned by the next
+  writer under the lock.
+
+Platform limitation, explicit and narrow: Node's standard library
+has no portable file lock or named mutex, and directory fsync is not
+available on Windows through Node. If a host process is killed while
+holding the lock, the lock file remains, later writers fail closed
+as contended inside their bound, status reports the pending
+operation as uncertain requiring a fresh sign-in, and no second
+refresh of that generation can start. Recovery in this prototype is
+deleting the disposable directory. That is a safety result, not a
+liveness or production claim. A Windows user-protected store
+(Credential Manager or DPAPI-backed storage), a Windows named mutex
+or equivalent operating system lock with abandoned-owner handling,
+signed installation and registration, and Windows durability
+qualification are separate follow-up slices. No claim of operating
+system protection is made from this fixture, and the prototype was
+witnessed on Linux only.
+
+Automated in `tests/unit/synthetic-account-store.test.ts`, including
+two independent actual host processes sharing one disposable store
+through the real framing and session code: normal success and
+restart recovery, concurrent single-writer refresh with a refresh
+counter proving one simulated step, kill and restart of the lock
+owner mid-refresh with no double refresh or old-generation
+resurrection, fail-closed contention, partial, malformed and
+symlinked state, account A and B isolation including same email
+with different subject and different client with same subject,
+logout and account switch against an overlapping refresh, stale
+authority and stale sign-in commit rejection, bounded cancellation
+while waiting on the lock, bounded hung-refresh timeout, revocation
+local clear, crash fault injection after temporary-file fsync and
+before the atomic rename at the real storage boundary, the subject
+validated by the synthetic OAuth flow binding host-side, and the
+default entrypoint staying unchanged while ignoring synthetic
+configuration.
+
+Still excluded: real provider endpoints or login, real credentials
+or accounts, production credential storage, operating system
+keychain or user-protected store use, installer or registration on a
+user machine, product manifest or IPC permission changes, a new CI
+or Windows job, inference gating on account state, deployment,
+spending and release. Fake translation is not gated on the synthetic
+account state in this slice.
+
 ## Next gates
 
 1. Independent review of this slice at exact head.
@@ -297,6 +409,8 @@ synthetic name remains required before any distribution.
 3. Provider policy confirmation for loopback redirect, issued client
    binding, native token use, refresh persistence, multiple accounts
    and third-party distribution.
-4. Separate approved slices for cross-process lock, credential
-   storage, real auth flow, product `nativeMessaging` permission
-   with its `docs/permissions.md` update, and signed distribution.
+4. Separate approved slices for a production operating system lock
+   (the slice 4 lock is a synthetic fail-closed prototype only),
+   credential storage in a qualified user-protected store, real
+   auth flow, product `nativeMessaging` permission with its
+   `docs/permissions.md` update, and signed distribution.

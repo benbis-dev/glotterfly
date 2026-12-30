@@ -36,6 +36,10 @@ export type HostRequest =
   | { v: 1; id: string; op: "translate.cancel"; targetId: string }
   | { v: 1; id: string; op: "auth.start" }
   | { v: 1; id: string; op: "auth.cancel" }
+  // Synthetic account store slice only. The shipped entrypoint has
+  // no store, so this fails before start there; no field can name an
+  // account, client, subject or credential.
+  | { v: 1; id: string; op: "auth.refresh" }
   | { v: 1; id: string; op: "logout" };
 
 // "failed" is a definitive failure after work started (for example a
@@ -141,6 +145,7 @@ export function parseHostRequest(input: unknown): HostRequest {
     case "status":
     case "auth.start":
     case "auth.cancel":
+    case "auth.refresh":
     case "logout":
       exactKeys(input, ["v", "id", "op"]);
       return { v: 1, id, op };
