@@ -7,6 +7,7 @@ const languageSelect = document.querySelector<HTMLSelectElement>("#target-langua
 // default build never does, and this popup then behaves exactly as
 // before. Synthetic translation is fake companion output only.
 let synthetic = false;
+let syntheticRunning = false;
 
 async function loadSettings(): Promise<void> {
   const stored = await browser.storage.local.get("targetLanguage");
@@ -36,6 +37,19 @@ languageSelect?.addEventListener("change", () => {
 
 inspectButton?.addEventListener("click", () => {
   void (async () => {
+    if (syntheticRunning) {
+      // The same button stops the in-flight operation. The
+      // background aborts only that operation, disconnects its
+      // native port and invalidates the collected batch, so no
+      // late result can render. A later click is a fresh action.
+      if (status) status.textContent = "Stopping the synthetic translation...";
+      try {
+        await browser.runtime.sendMessage({ type: "translation.stop" });
+      } catch {
+        if (status) status.textContent = "Stop could not be sent.";
+      }
+      return;
+    }
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     if (tab?.id === undefined) {
       if (status) status.textContent = "No active tab is available.";
@@ -43,11 +57,13 @@ inspectButton?.addEventListener("click", () => {
     }
 
     if (synthetic) {
+      syntheticRunning = true;
+      inspectButton.textContent = "Stop synthetic translation";
       if (status) status.textContent = "Translating with the fake companion...";
       try {
         const reply = await browser.runtime.sendMessage<
           { type: string; tabId: number; targetLanguage: string },
-          { ok?: unknown; rendered?: unknown } | undefined
+          { ok?: unknown; rendered?: unknown; error?: unknown } | undefined
         >({
           type: "synthetic.translatePage",
           tabId: tab.id,
@@ -57,10 +73,15 @@ inspectButton?.addEventListener("click", () => {
           status.textContent =
             reply?.ok === true && typeof reply.rendered === "number"
               ? `Synthetic translation rendered for ${String(reply.rendered)} blocks.`
-              : "Synthetic translation failed. Nothing was resent.";
+              : reply?.error === "synthetic_cancelled"
+                ? "Synthetic translation stopped. Nothing was rendered or resent."
+                : "Synthetic translation failed. Nothing was resent.";
         }
       } catch {
         if (status) status.textContent = "Synthetic translation failed. Nothing was resent.";
+      } finally {
+        syntheticRunning = false;
+        inspectButton.textContent = "Translate this page (synthetic)";
       }
       return;
     }

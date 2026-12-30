@@ -19,20 +19,42 @@ const manifest = browser.runtime.getManifest();
 const syntheticEnabled =
   __GLOTTERFLY_SYNTHETIC_NATIVE__ && (manifest.permissions ?? []).includes("nativeMessaging");
 
-const runSynthetic = syntheticEnabled
+// Frame 0 is the top frame. Injection and every collect, render and
+// invalidate message are pinned to it, and each operation carries
+// its own id, so a result can only render into the exact document
+// and batch it was collected from, never a subframe, a navigated
+// replacement document or a later operation in the same tab.
+const TOP_FRAME_ID = 0;
+
+const syntheticPipeline = syntheticEnabled
   ? createSyntheticPipeline({
       injectPageScript: async (tabId) => {
         await browser.scripting.executeScript({
-          target: { tabId },
+          target: { tabId, frameIds: [TOP_FRAME_ID] },
           files: ["/page-translate.js"],
         });
       },
-      collectSegments: (tabId) => browser.tabs.sendMessage(tabId, { type: "synthetic.collect" }),
+      collectSegments: (tabId, operationId) =>
+        browser.tabs.sendMessage(
+          tabId,
+          { type: "synthetic.collect", operationId },
+          { frameId: TOP_FRAME_ID },
+        ),
       translate: createSyntheticNativeTranslator({
         connectNative: (hostName) => browser.runtime.connectNative(hostName),
       }),
-      renderSegments: (tabId, segments) =>
-        browser.tabs.sendMessage(tabId, { type: "synthetic.render", segments }),
+      renderSegments: (tabId, operationId, segments) =>
+        browser.tabs.sendMessage(
+          tabId,
+          { type: "synthetic.render", operationId, segments },
+          { frameId: TOP_FRAME_ID },
+        ),
+      invalidate: (tabId, operationId) =>
+        browser.tabs.sendMessage(
+          tabId,
+          { type: "synthetic.invalidate", operationId },
+          { frameId: TOP_FRAME_ID },
+        ),
     })
   : undefined;
 
@@ -40,7 +62,9 @@ const handler = createBackgroundHandler({
   version: manifest.version,
   extensionId: browser.runtime.id,
   runInference: createOrchestratorRunner(() => Promise.resolve(null)),
-  ...(runSynthetic ? { runSynthetic } : {}),
+  ...(syntheticPipeline
+    ? { runSynthetic: syntheticPipeline.run, stopSynthetic: syntheticPipeline.stop }
+    : {}),
 });
 
 export default defineBackground(() => {

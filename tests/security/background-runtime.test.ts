@@ -133,4 +133,46 @@ describe("synthetic variant gate", () => {
     expect(response.ok).toBe(false);
     expect(runSynthetic).not.toHaveBeenCalled();
   });
+
+  it("stop reaches only the synthetic operation from an extension page", async () => {
+    const stopSynthetic = vi.fn(() => true);
+    const handle = createBackgroundHandler({
+      version: "0.5.0",
+      extensionId: "ext-id",
+      runInference: vi.fn(() => Promise.resolve({ text: "Hei" })),
+      runSynthetic: vi.fn(() => Promise.resolve({ rendered: 2 })),
+      stopSynthetic,
+    });
+    await expect(handle({ type: "translation.stop" }, webPage)).resolves.toEqual({
+      ok: false,
+      error: "unauthorized_sender",
+    });
+    expect(stopSynthetic).not.toHaveBeenCalled();
+    await expect(handle({ type: "translation.stop" }, extensionPage)).resolves.toEqual({
+      ok: true,
+      stopped: true,
+    });
+    expect(stopSynthetic).toHaveBeenCalledTimes(1);
+  });
+
+  it("stop in the default build stops nothing and cancelled runs report as cancelled", async () => {
+    const { handle } = handler();
+    await expect(handle({ type: "translation.stop" }, extensionPage)).resolves.toEqual({
+      ok: true,
+      stopped: false,
+    });
+    const cancelled = createBackgroundHandler({
+      version: "0.5.0",
+      extensionId: "ext-id",
+      runInference: vi.fn(() => Promise.resolve({ text: "Hei" })),
+      runSynthetic: vi.fn(() =>
+        Promise.reject(Object.assign(new Error("cancelled"), { code: "cancelled" })),
+      ),
+      stopSynthetic: () => true,
+    });
+    await expect(cancelled(message, extensionPage)).resolves.toEqual({
+      ok: false,
+      error: "synthetic_cancelled",
+    });
+  });
 });

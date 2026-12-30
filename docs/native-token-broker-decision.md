@@ -250,12 +250,29 @@ Included:
   `dev.benbis.glotterfly.prototype`. No caller can supply a host,
   URL, endpoint, model or credential.
 - Hello must complete with the `fake-translate` capability before
-  any page text is sent. Host output is validated field by field:
-  exact request id, chunk sequence, segment ids drawn only from the
-  request, no duplicates, bounded text, complete set before the
-  terminal result is accepted. Disconnect or timeout is
-  `outcome_unknown`, renders nothing, and is never resent; retry is
-  a new user click. One synthetic translation runs at a time.
+  any page text is sent. The native port has an explicit
+  awaiting-hello then awaiting-result phase and a closed message
+  schema: a duplicate hello, a chunk or completion for the
+  translate id before hello, or an unknown extra field fails the
+  request closed and exactly one translate is ever sent. Host
+  output is validated field by field: exact request id, chunk
+  sequence, segment ids drawn only from the request, no
+  duplicates, bounded text, complete set before the terminal
+  result is accepted. Disconnect or timeout is `outcome_unknown`,
+  renders nothing, and is never resent; retry is a new user click
+  on a new port. One synthetic translation runs at a time.
+- Collection and rendering are bound to a per-operation id and the
+  exact original text of every collected node in the injected top
+  frame. Render prevalidates the whole returned set against the
+  current nodes before the first DOM write, so a mutated, removed,
+  stale or partial batch writes nothing. The page listener is
+  registered only in the synthetic build; the default build keeps
+  only the inspect action and cannot collect or render synthetic
+  messages.
+- The popup button stops the in-flight operation: the background
+  aborts only that operation, disconnects its native port through
+  the AbortSignal, invalidates the collected batch in the page so
+  a late render is rejected, and releases the busy state.
 - Validated results render back into the same tab with
   `textContent`, bilingual, after restoring any previous synthetic
   rendering. Page code never sees a credential, host name or URL.
