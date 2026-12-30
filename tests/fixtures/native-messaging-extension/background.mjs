@@ -76,6 +76,26 @@ function send(request, onMessage) {
   return id;
 }
 
+// Observed translate for the Windows witness: the fixture page
+// opens this port and receives every host reply as it arrives, so
+// the witness can synchronise on the actual first chunk before
+// killing the host mid-request. Extension pages only; the fixture
+// has no content scripts. Synthetic segments only, as below.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "fixture-observe") return;
+  port.onMessage.addListener((message) => {
+    if (message.kind !== "translate" || !Array.isArray(message.segments)) return;
+    send(
+      {
+        op: "translate",
+        targetLanguage: "fi",
+        segments: message.segments,
+      },
+      (reply) => port.postMessage(reply),
+    );
+  });
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.kind === "hello") {
     send({ op: "hello", client: "glotterfly-fixture", protocol: 1 }, sendResponse);
@@ -87,14 +107,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.kind === "translate") {
     const chunks = [];
+    // The Windows witness passes its own synthetic segments; the host
+    // validates them strictly. Manual popup use keeps the defaults.
+    const segments = Array.isArray(message.segments)
+      ? message.segments
+      : [
+          { id: "a", text: "Synthetic fixture text." },
+          { id: "b", text: "Second synthetic segment." },
+        ];
     send(
       {
         op: "translate",
         targetLanguage: "fi",
-        segments: [
-          { id: "a", text: "Synthetic fixture text." },
-          { id: "b", text: "Second synthetic segment." },
-        ],
+        segments,
       },
       (reply) => {
         if (reply.event === "chunk") chunks.push(...reply.segments);
