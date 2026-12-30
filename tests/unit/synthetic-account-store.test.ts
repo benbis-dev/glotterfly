@@ -393,7 +393,7 @@ describe("synthetic account store", () => {
     const dir = tempDir();
     const store = makeStore(dir);
     const first = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
-    const revisionAtAttemptStart = store.status().revision;
+    const attempt = await store.beginSignIn();
     await store.signOut();
 
     let simulations = 0;
@@ -405,10 +405,7 @@ describe("synthetic account store", () => {
       code: "not_signed_in",
     });
     await expect(
-      store.signIn(
-        { clientId: CLIENT, subject: SUBJECT_A },
-        { expectedRevision: revisionAtAttemptStart },
-      ),
+      store.commitSignIn({ clientId: CLIENT, subject: SUBJECT_A }, attempt),
     ).rejects.toMatchObject({ code: "stale_revision" });
     expect(simulations).toBe(0);
     expect(store.status().state).toBe("signed_out");
@@ -423,44 +420,41 @@ describe("synthetic account store", () => {
   });
 
   it("fences pending sign-ins on explicit logout from absent and already signed-out states", async () => {
-    // Absent store: the attempt captures revision 0 and no host,
-    // then an explicit logout must still advance a durable fence.
+    // Absent store: beginning an attempt durably creates the
+    // signed-out store, so the ticket carries a real epoch and
+    // revision, never the null epoch and revision 0 of the absent
+    // snapshot. An explicit logout then advances the fence and the
+    // ticket commits stale.
     const absentDir = tempDir();
     const absent = makeStore(absentDir);
-    const absentFence = absent.status();
-    expect(absentFence).toMatchObject({ revision: 0, hostId: null });
+    expect(absent.status()).toMatchObject({ revision: 0, hostId: null, hostBound: false });
+    const absentAttempt = await absent.beginSignIn();
+    expect(absentAttempt.hostId).toBe(absent.status().hostId);
+    expect(absentAttempt.revision).toBe(absent.status().revision);
+    expect(absentAttempt.revision).toBeGreaterThan(0);
+    expect(absent.status()).toMatchObject({ state: "signed_out", hostBound: true });
     expect(await absent.signOut()).toEqual({ outcome: "already_signed_out", generation: 0 });
-    expect(absent.status().revision).toBeGreaterThan(absentFence.revision);
-    expect(absent.status().hostId).not.toBeNull();
+    expect(absent.status().revision).toBeGreaterThan(absentAttempt.revision);
     await expect(
-      absent.signIn(
-        { clientId: CLIENT, subject: SUBJECT_A },
-        { expectedRevision: absentFence.revision, expectedHostId: absentFence.hostId },
-      ),
+      absent.commitSignIn({ clientId: CLIENT, subject: SUBJECT_A }, absentAttempt),
     ).rejects.toMatchObject({ code: "stale_revision" });
     expect(absent.status().state).toBe("signed_out");
-    // A fresh attempt capturing the post-logout fence still works.
-    const fresh = absent.status();
-    await absent.signIn(
-      { clientId: CLIENT, subject: SUBJECT_A },
-      { expectedRevision: fresh.revision, expectedHostId: fresh.hostId },
-    );
+    // A fresh attempt begun after the logout still commits.
+    const freshAttempt = await absent.beginSignIn();
+    await absent.commitSignIn({ clientId: CLIENT, subject: SUBJECT_A }, freshAttempt);
     expect(absent.status().state).toBe("signed_in");
 
     // Already signed out after a prior logout: a second explicit
-    // logout fences an attempt captured before it.
+    // logout fences an attempt begun before it.
     const dir = tempDir();
     const store = makeStore(dir);
     await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
     await store.signOut();
-    const fence = store.status();
+    const attempt = await store.beginSignIn();
     expect(await store.signOut()).toEqual({ outcome: "already_signed_out", generation: 0 });
-    expect(store.status().revision).toBeGreaterThan(fence.revision);
+    expect(store.status().revision).toBeGreaterThan(attempt.revision);
     await expect(
-      store.signIn(
-        { clientId: CLIENT, subject: SUBJECT_A },
-        { expectedRevision: fence.revision, expectedHostId: fence.hostId },
-      ),
+      store.commitSignIn({ clientId: CLIENT, subject: SUBJECT_A }, attempt),
     ).rejects.toMatchObject({ code: "stale_revision" });
     expect(store.status().state).toBe("signed_out");
   });
@@ -469,8 +463,8 @@ describe("synthetic account store", () => {
     const dir = tempDir();
     const store = makeStore(dir);
     const first = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
-    const oldFence = store.status();
-    expect(first.authority.hostId).toBe(oldFence.hostId);
+    const oldAttempt = await store.beginSignIn();
+    expect(first.authority.hostId).toBe(oldAttempt.hostId);
 
     // Documented reset: delete the disposable directory. A pending
     // sign-in fenced to the old installation cannot commit into the
@@ -479,7 +473,7 @@ describe("synthetic account store", () => {
     // generation.
     rmSync(dir, { recursive: true, force: true });
     await expect(
-      store.signIn({ clientId: CLIENT, subject: SUBJECT_A }, { expectedHostId: oldFence.hostId }),
+      store.commitSignIn({ clientId: CLIENT, subject: SUBJECT_A }, oldAttempt),
     ).rejects.toMatchObject({ code: "stale_revision" });
     const recreated = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
     expect(recreated.generation).toBe(1);
@@ -500,6 +494,69 @@ describe("synthetic account store", () => {
     await expect(
       store.refresh(recreated.authority, () => Promise.resolve("ok")),
     ).resolves.toMatchObject({ outcome: "refreshed", generation: 2 });
+  });
+
+  it("refuses partial and null-epoch tickets across reset histories", async () => {
+    const identity = { clientId: CLIENT, subject: SUBJECT_A };
+
+    // History one: sign in, retain only the revision, reset, and a
+    // new host signs the same subject in at the same revision. The
+    // retained revision alone, and the complete ticket minted
+    // under the old epoch, both refuse instead of committing
+    // generation 2 into the new installation.
+    const dir = tempDir();
+    const store = makeStore(dir);
+    await store.signIn(identity);
+    const oldAttempt = await store.beginSignIn();
+    expect(oldAttempt.revision).toBe(1);
+    rmSync(dir, { recursive: true, force: true });
+    const recreated = await store.signIn(identity);
+    expect(recreated.generation).toBe(1);
+    expect(store.status().revision).toBe(oldAttempt.revision);
+    expect(store.status().hostId).not.toBe(oldAttempt.hostId);
+    await expect(store.commitSignIn(identity, oldAttempt)).rejects.toMatchObject({
+      code: "stale_revision",
+    });
+    await expect(
+      store.commitSignIn(identity, { revision: oldAttempt.revision } as never),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    await expect(
+      store.commitSignIn(identity, { hostId: oldAttempt.hostId } as never),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(store.status()).toMatchObject({ state: "signed_in", generation: 1 });
+    // Positive control: a fresh ticket from the new host commits.
+    const freshAttempt = await store.beginSignIn();
+    const recommitted = await store.commitSignIn(identity, freshAttempt);
+    expect(recommitted.generation).toBe(2);
+
+    // History two: an absent snapshot carries revision 0 and a null
+    // epoch. Beginning the attempt mints a durable epoch instead,
+    // an explicit logout fences that ticket, and after the
+    // documented reset neither the ticket nor the old null-epoch
+    // snapshot value commits into the absent store.
+    const absentDir = tempDir();
+    const absent = makeStore(absentDir);
+    const absentSnapshot = absent.status();
+    expect(absentSnapshot).toMatchObject({ revision: 0, hostId: null });
+    const absentAttempt = await absent.beginSignIn();
+    expect(absentAttempt.hostId).not.toBeNull();
+    expect(await absent.signOut()).toEqual({ outcome: "already_signed_out", generation: 0 });
+    rmSync(absentDir, { recursive: true, force: true });
+    await expect(absent.commitSignIn(identity, absentAttempt)).rejects.toMatchObject({
+      code: "stale_revision",
+    });
+    await expect(
+      absent.commitSignIn(identity, {
+        revision: absentSnapshot.revision,
+        hostId: absentSnapshot.hostId,
+      } as never),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(absent.status()).toMatchObject({ state: "signed_out", hostBound: false });
+    // Positive control: a fresh begin and commit after reset works.
+    const resetAttempt = await absent.beginSignIn();
+    const signedIn = await absent.commitSignIn(identity, resetAttempt);
+    expect(signedIn.generation).toBe(1);
+    expect(absent.status().state).toBe("signed_in");
   });
 
   it("settles cancelled when cancellation lands after the refresh step settles", async () => {

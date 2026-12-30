@@ -132,10 +132,10 @@ export interface SyntheticAccountSnapshot {
   hostBound: boolean;
   /**
    * Persisted host/installation epoch, or null before creation.
-   * Host-side only, like authority: a pending sign-in captures it
-   * with the revision so its commit is fenced to this exact
-   * installation, not merely to a revision number another
-   * installation could also reach. Never serialise into IPC.
+   * Host-side only, like authority. This snapshot value is not a
+   * sign-in fence: a delayed commit is fenced only by the
+   * complete ticket beginSignIn mints, never by fields copied
+   * out of a snapshot. Never serialise into IPC.
    */
   hostId: string | null;
   /** Host-side only. Never serialise this into an IPC message. */
@@ -199,6 +199,24 @@ export interface SyntheticAccountStoreOptions {
 export interface SyntheticSignInResult {
   authority: SyntheticSessionAuthority;
   generation: number;
+  revision: number;
+}
+
+/**
+ * Complete fence for a delayed sign-in commit, minted by
+ * beginSignIn at the actual attempt start and held only in host
+ * memory. The host epoch is always a durable non-null installation
+ * identity: beginSignIn creates and durably writes the signed-out
+ * store first when none exists, so a ticket never carries the null
+ * epoch or revision 0 of an absent store. commitSignIn requires
+ * this whole ticket and matches both fields exactly, so a logout,
+ * a reset that recreates the directory, or a new installation that
+ * reaches the same revision can never satisfy a ticket minted
+ * under the previous state. There is no partial-ticket form.
+ * Host-side only, like authority. Never serialise into IPC.
+ */
+export interface SyntheticSignInAttempt {
+  hostId: string;
   revision: number;
 }
 
@@ -286,6 +304,23 @@ function validCounter(value: unknown): value is number {
     Number.isSafeInteger(value) &&
     value >= 0 &&
     value < Number.MAX_SAFE_INTEGER
+  );
+}
+
+/**
+ * A delayed-commit ticket is complete or it is nothing: exactly the
+ * epoch and revision fields, a non-null installation epoch in the
+ * minted format, and a revision a created store can actually carry.
+ * A revision-only, epoch-only or null-epoch value captured from a
+ * status snapshot is not a ticket and never commits.
+ */
+function validSignInAttempt(value: unknown): value is SyntheticSignInAttempt {
+  if (!isRecord(value) || !exactKeys(value, ["hostId", "revision"])) return false;
+  return (
+    typeof value["hostId"] === "string" &&
+    HOST_ID.test(value["hostId"]) &&
+    validCounter(value["revision"]) &&
+    value["revision"] >= 1
   );
 }
 
@@ -599,34 +634,92 @@ export class SyntheticAccountStore {
   }
 
   /**
-   * Establish a fresh session for an already validated identity.
-   * The exact issued client must match this installation binding;
-   * a different client, even with the same subject, is refused and
-   * leaves every existing record untouched. Signing in switches the
-   * single active account: the previous account is signed out
-   * locally with a generation bump, so its authority dies. A fresh
-   * sign-in is also the recovery path from uncertain or revoked
-   * state, and it always creates a new generation; revoked or stale
-   * authority itself is never reopened.
-   *
-   * expectedRevision binds the commit to the store state observed
-   * when the sign-in attempt started. If a logout, refresh or other
-   * sign-in landed in between, the commit is stale and refused
-   * instead of resurrecting a session after logout. Every explicit
-   * logout advances that fence durably, including from an absent or
-   * already signed-out store. expectedHostId binds the same commit
-   * to the exact host/installation epoch observed at attempt start
-   * (null when no store existed yet), so deleting and recreating
-   * the disposable directory cannot satisfy a fence captured under
-   * the previous installation by reaching the same revision.
+   * Start a delayed sign-in attempt and mint its complete fence
+   * ticket. Call this at the actual attempt start, before any
+   * external validation step the commit will wait on, and hand the
+   * ticket to commitSignIn. Under the lock, an absent store is
+   * first created as a durable signed-out state, so the ticket
+   * always carries a non-null installation epoch and a real
+   * revision, never the null epoch and revision 0 a status
+   * snapshot reports for an absent store. An existing store is
+   * left untouched and the ticket names its current epoch and
+   * revision. While a durability fence is present the visible
+   * state is not a settled commit, so no ticket is minted from
+   * it: recovery from that state is a fresh immediate signIn or
+   * signOut, after which a new attempt can begin.
+   */
+  async beginSignIn(options: { signal?: AbortSignal } = {}): Promise<SyntheticSignInAttempt> {
+    return this.withLock(options.signal, () => {
+      if (this.isFenced()) {
+        throw new SyntheticAccountStoreError("requires_relogin");
+      }
+      const existing = this.readState();
+      if (existing !== null) {
+        this.assertBinding(existing);
+        return { hostId: existing.hostId, revision: existing.revision };
+      }
+      const initial = this.initialState();
+      initial.revision += 1;
+      this.writeState(initial);
+      return { hostId: initial.hostId, revision: initial.revision };
+    });
+  }
+
+  /**
+   * Immediate direct sign-in helper: establish a fresh session
+   * for an already validated identity in this same step, with no
+   * delay between validation and commit for a logout or reset to
+   * land in. It takes no fence because there is no attempt window
+   * to fence. A caller whose commit waits on anything external
+   * must not use this helper for the delayed commit; it begins
+   * with beginSignIn and commits with commitSignIn instead.
    */
   async signIn(
     identity: SyntheticValidatedIdentity,
-    options: {
-      expectedRevision?: number;
-      expectedHostId?: string | null;
-      signal?: AbortSignal;
-    } = {},
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SyntheticSignInResult> {
+    return this.commitSignInInternal(identity, null, options.signal);
+  }
+
+  /**
+   * Delayed sign-in commit. The complete ticket from beginSignIn
+   * is mandatory: both its installation epoch and its revision
+   * must still match the store exactly under the lock. A logout,
+   * refresh or other sign-in in between advances the revision, a
+   * reset recreates the directory under a new epoch (or leaves it
+   * absent), and either makes this commit stale instead of
+   * resurrecting a session. A partial, null-epoch or otherwise
+   * malformed ticket is refused the same way; there is no
+   * optional-field form that skips either check.
+   */
+  async commitSignIn(
+    identity: SyntheticValidatedIdentity,
+    attempt: SyntheticSignInAttempt,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SyntheticSignInResult> {
+    if (!validSignInAttempt(attempt)) {
+      throw new SyntheticAccountStoreError("stale_revision");
+    }
+    return this.commitSignInInternal(identity, attempt, options.signal);
+  }
+
+  /**
+   * Shared commit for the immediate helper (attempt null, no
+   * window to fence) and the delayed path (complete ticket,
+   * matched exactly). The exact issued client must match this
+   * installation binding; a different client, even with the same
+   * subject, is refused and leaves every existing record
+   * untouched. Signing in switches the single active account:
+   * the previous account is signed out locally with a generation
+   * bump, so its authority dies. A fresh sign-in is also the
+   * recovery path from uncertain or revoked state, and it always
+   * creates a new generation; revoked or stale authority itself
+   * is never reopened.
+   */
+  private async commitSignInInternal(
+    identity: SyntheticValidatedIdentity,
+    attempt: SyntheticSignInAttempt | null,
+    signal: AbortSignal | undefined,
   ): Promise<SyntheticSignInResult> {
     if (!validIdentity(identity)) {
       throw new SyntheticAccountStoreError("store_unavailable");
@@ -634,19 +727,18 @@ export class SyntheticAccountStore {
     if (identity.clientId !== this.expectedClientId) {
       throw new SyntheticAccountStoreError("client_binding_mismatch");
     }
-    return this.withLock(options.signal, () => {
+    return this.withLock(signal, () => {
       const existing = this.readState();
-      if (
-        options.expectedHostId !== undefined &&
-        (existing?.hostId ?? null) !== options.expectedHostId
-      ) {
+      const attemptMatches =
+        attempt === null ||
+        (existing !== null &&
+          existing.hostId === attempt.hostId &&
+          existing.revision === attempt.revision);
+      if (!attemptMatches) {
         throw new SyntheticAccountStoreError("stale_revision");
       }
       const state = existing ?? this.initialState();
       this.assertBinding(state);
-      if (options.expectedRevision !== undefined && state.revision !== options.expectedRevision) {
-        throw new SyntheticAccountStoreError("stale_revision");
-      }
       this.settlePendingAsUncertain(state);
       let record = state.accounts.find((candidate) => sameIdentity(candidate, identity));
       if (record === undefined) {
@@ -865,9 +957,9 @@ export class SyntheticAccountStore {
       const state = this.readState();
       if (state === null) {
         // An explicit logout is a durable fence even when no store
-        // exists yet: create the signed-out state so a sign-in
-        // attempt that captured revision 0 before this logout
-        // commits stale instead of signing in after it.
+        // exists yet: create the signed-out state under a fresh
+        // epoch so no ticket minted before this logout, and no
+        // null-epoch snapshot value, can commit after it.
         const initial = this.initialState();
         initial.revision += 1;
         this.writeState(initial);
