@@ -2,8 +2,9 @@
 
 ## Status
 
-Prototype slice 1 only, approved by Tai on 30 December 2026 as "build
-the prototype". Synthetic data only. This record adds no product
+Prototype slices 1 and 2, approved by Tai on 30 December 2026 as
+"build the prototype" and "continue synthetic OAuth". Synthetic data
+only. This record adds no product
 permission, no live sign-in, no credential, no provider call, no
 persistence, no installer and no release. The product extension in
 `apps/extension/` is unchanged and still does not request
@@ -138,6 +139,94 @@ packaging, SmartScreen reputation and store extension ID stability
 are also unexercised. This slice does not claim that run has
 happened.
 
+## Slice 2 scope
+
+Slice 2 adds a synthetic loopback OAuth flow behind a test-only seam
+in `packages/native-host/src/oauth.ts`. The shipped entrypoint passes
+no auth configuration, so `auth.start` and `auth.cancel` stay
+unavailable there and the product extension is unchanged. The fake
+provider, synthetic keys and identity validator exist only in
+`tests/unit/native-oauth.test.ts`; no real provider endpoint, login,
+credential, account, persistence or inference is involved, and the
+flow refuses any authorization endpoint that is not plain http on
+127.0.0.1, so the seam cannot be pointed at a real provider.
+
+Included:
+
+- Fresh transaction per attempt: state, nonce and PKCE verifier and
+  challenge are generated in the host for every `auth.start`, never
+  reused across replacement, failure or success.
+- The host binds 127.0.0.1 on an OS-assigned port before constructing
+  the exact redirect URI `http://127.0.0.1:<port>/auth/callback`, then
+  opens only the synthetic authorize URL itself. No auth URL, state,
+  code, verifier or token crosses extension IPC in either direction;
+  IPC carries only a bounded signed-in flag and fixed outcome codes.
+- Callback admission is distinct from the extension DNR callback path
+  and leaves its strict admission untouched. Method, Host header,
+  fixed path, target size and body absence are validated. The raw
+  request target must be the exact origin-form callback path before
+  any URL parsing, so dot-segment, alternate and absolute-form
+  targets that a normalizing parser would rewrite are rejected
+  without consuming the attempt. Only
+  exactly one matching state can consume the attempt: wrong, missing
+  or duplicate state, and every other non-matching request, is a
+  bounded bad attempt that does not consume it. A matching state with
+  a malformed shape, wrong client ID, provider error or denial fails
+  closed and consumes it. Bad attempts and total wait are bounded.
+- The callback page is a fixed generic message with no-store,
+  no-referrer and a `default-src 'none'` policy, echoing no code,
+  state or provider text. It is served before exchange, identity
+  and scope gates run, so it stays neutral (callback received,
+  return to the app for the result) and never claims success early.
+  The listener closes on completion, denial,
+  malformed callback, attempt cap, timeout, `auth.cancel`, logout,
+  replacement, port disconnect and host death, before any exchange.
+- Exactly one exchange per code, bound to the exact redirect URI,
+  client ID and PKCE verifier. A definitive rejection is `failed`; a
+  transport failure or exchange timeout is `outcome_unknown`; neither
+  is retried. Cancel and the exchange deadline bound the exchange
+  await itself, and identity validation separately, so a
+  noncooperative dependency that ignores its abort signal and never
+  settles still ends the attempt exactly once with any late value
+  discarded. The token response shape is strictly validated, the
+  granted scope must include the direct scope, and identity is gated
+  cryptographically through an injected validator (jose against a
+  synthetic local JWKS in tests) checking signature, issuer, exact
+  audience, expiry and nonce. Tokens and subject are discarded; the
+  only retained state is an in-memory signed-in flag.
+- A second `auth.start` replaces a pending attempt and kills its
+  state. Cancel or replacement landing while the listener binds
+  never opens the browser, and the host rechecks attempt ownership
+  and the abort controller at the final state-commit boundary, so a
+  stale attempt cannot set the signed-in flag or claim completion.
+  Translation interleaves with a pending attempt. A new
+  terminal state `failed` covers definitive failure after work
+  started, distinct from `failed_before_start` and `outcome_unknown`.
+
+Automated in `tests/unit/native-oauth.test.ts` against a real
+127.0.0.1 listener and fake provider over real HTTP: end-to-end
+success with IPC secrecy checks, non-consuming bad requests, attempt
+cap, denial, seven matching-state malformed shapes, cancel, logout,
+dispose, timeout, replacement, port conflict, non-loopback endpoint
+refusal, browser-open failure, an opener that returns only after the
+callback arrived, definitive and unknown exchange
+outcomes, cancel during a hung exchange, noncooperative exchange
+and validator deadline and cancel bounds, alternate raw callback
+paths, a neutral callback page on later gate failures, cancel and
+replacement at the state-commit boundary, immediate cancel and
+replacement before browser open, five identity failures including
+multi-audience,
+missing direct scope, fresh transactions, provider-side exact
+redirect, client and PKCE binding with single presentation, and the
+no-seam session staying unavailable.
+
+Still excluded: real provider endpoints or login, real credentials or
+accounts, persistent storage or sessions, inference, product manifest
+permissions, registration or installation on a user machine,
+deployment, spending and release. Cross-process single ownership,
+credential storage and provider policy confirmation remain open gates
+before any real credential exists.
+
 ## Next gates
 
 1. Independent review of this slice at exact head.
@@ -146,5 +235,5 @@ happened.
    binding, native token use, refresh persistence, multiple accounts
    and third-party distribution.
 4. Separate approved slices for cross-process lock, credential
-   storage, auth flow, product `nativeMessaging` permission with its
-   `docs/permissions.md` update, and signed distribution.
+   storage, real auth flow, product `nativeMessaging` permission
+   with its `docs/permissions.md` update, and signed distribution.
