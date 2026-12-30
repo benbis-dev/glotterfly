@@ -71,6 +71,10 @@ export class CallbackLifecycle {
   #active: { transaction: AuthorizationTransaction; expiresAt: number } | null = null;
   #starting = false;
   #timer: unknown = null;
+  // Set when rule removal failed, so a leftover rule may still exist.
+  // A replacement attempt is refused until reconciliation verifies
+  // the orphan rule is gone.
+  #orphanRule = false;
 
   constructor(deps: CallbackLifecycleDeps) {
     this.#dnr = deps.dnr;
@@ -92,6 +96,9 @@ export class CallbackLifecycle {
   async begin(transaction: AuthorizationTransaction, options: BeginCallbackOptions): Promise<void> {
     if (this.#active !== null || this.#starting) {
       throw new Error("An authorization callback attempt is already active");
+    }
+    if (this.#orphanRule) {
+      throw new Error("Callback rule cleanup is unverified; reconcile before a new attempt");
     }
     if (
       !Number.isFinite(options.timeoutMs) ||
@@ -191,6 +198,12 @@ export class CallbackLifecycle {
       this.#timer = null;
     }
     this.#active = null;
-    await removeLoopbackIntercept(this.#dnr);
+    try {
+      await removeLoopbackIntercept(this.#dnr);
+    } catch (error) {
+      this.#orphanRule = true;
+      throw error;
+    }
+    this.#orphanRule = false;
   }
 }

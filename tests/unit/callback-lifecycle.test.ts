@@ -162,9 +162,24 @@ describe("callback lifecycle", () => {
     dnr.updateSessionRules.mockRejectedValueOnce(new Error("synthetic remove failure"));
     await expect(lifecycle.consume(CALLBACK)).rejects.toThrow("synthetic remove failure");
     expect(lifecycle.active).toBe(false);
-    // Reconciliation can retry the cleanup after a surfaced failure.
+    // A replacement attempt is refused while the orphan rule may
+    // still exist, and refusing it does not touch the rule.
+    await expect(
+      lifecycle.begin(transaction(), {
+        extensionCallbackUrl: "chrome-extension://example/oauth-callback.html",
+        timeoutMs: 60_000,
+      }),
+    ).rejects.toThrow("cleanup is unverified");
+    expect(dnr.updateSessionRules).toHaveBeenCalledTimes(2);
+    // Reconciliation retries the cleanup; once verified, a new
+    // attempt may start.
     await expect(lifecycle.reconcile(null)).resolves.toBe(false);
     expect(dnr.updateSessionRules).toHaveBeenLastCalledWith({ removeRuleIds: [7001] });
+    await lifecycle.begin(transaction(), {
+      extensionCallbackUrl: "chrome-extension://example/oauth-callback.html",
+      timeoutMs: 60_000,
+    });
+    expect(lifecycle.active).toBe(true);
   });
 
   it("removes the rule and notifies on timeout", async () => {
