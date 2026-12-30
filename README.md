@@ -4,9 +4,9 @@ Glotterfly is an open-source browser extension for translating webpages directly
 
 ## Status
 
-Pre-alpha bootstrap. The next engineering slice is a hard feasibility spike for browser-only Sign in with ChatGPT (SIWC): exact loopback callback interception with Manifest V3 declarativeNetRequest, token validation, model listing, and one streamed Responses request.
+Pre-alpha. The Sign in with ChatGPT (SIWC) components are built and proven with synthetic fixtures only: loopback callback interception primitives with Manifest V3 declarativeNetRequest, cryptographic ID-token validation, model listing, and one streamed Responses request composed in the orchestrator. The privileged extension background runtime is wired to that orchestrator, but its production session provider is null, so live sign-in and inference stay unreachable and no credential is stored.
 
-The repository deliberately does **not** claim that browser-only SIWC credential storage is production-approved. The spike may use `chrome.storage.session` only as an experimental, browser-session-only mechanism until OpenAI explicitly confirms that design is acceptable.
+The repository deliberately does **not** claim that browser-only SIWC credential storage is production-approved, and synthetic proof is not a live callback or storage-policy result. Live browser navigation for sign-in and any credential storage still need separate approval, and `chrome.storage.session` must not be described as production-compliant until OpenAI explicitly confirms that design is acceptable.
 
 ## Product constraints
 
@@ -28,6 +28,7 @@ packages/openai-transport/ Fixed OpenAI transport and SSE handling
 packages/dom/              DOM discovery, segmentation, placeholders and safe rendering
 packages/translation/      Provider, batching, prompt, validation and queueing
 packages/protocol/         Runtime message schemas and trust-boundary validation
+packages/orchestrator/     SIWC sign-in and first-response composition
 tests/                     Unit, integration, e2e, security and HTML fixtures
 docs/                      Architecture, threat model, SIWC spike and release docs
 ```

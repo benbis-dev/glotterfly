@@ -21,20 +21,21 @@ The privileged runtime must not accept arbitrary fetch URLs from page-controlled
 
 ## Packages
 
-- `auth-siwc`: OAuth transaction construction, PKCE, callback validation, DNR loopback interception primitives, token response validation, refresh serialization, and revocation plumbing. ID-token cryptographic validation is deliberately deferred to the SIWC spike and must use a reviewed JOSE dependency.
+- `auth-siwc`: OAuth transaction construction, PKCE, callback validation, DNR loopback interception primitives, token response validation, refresh serialization, revocation plumbing, and cryptographic ID-token validation with the reviewed `jose` dependency pinned to the official issuer and JWKS.
 - `openai-transport`: fixed OpenAI model/Responses transport, structured errors, and SSE handling.
 - `dom`: conservative readable-block discovery, segmentation, placeholder protection, ephemeral cache, dynamic-page observation, and non-destructive rendering.
 - `translation`: provider interface, fake provider, context-aware batching, versioned prompt, result validation, and bounded concurrency.
 - `protocol`: runtime message schemas at extension trust boundaries.
-- `apps/extension`: WXT MV3 shell and UI entrypoints.
+- `orchestrator`: composition of SIWC sign-in, ID-token validation, model listing, and one streamed response, storing nothing and returning no token material. Proven with synthetic fixtures only.
+- `apps/extension`: WXT MV3 shell and UI entrypoints. The privileged background runtime is wired to the orchestrator behind the runtime protocol, with a null production session provider, so live sign-in and inference stay unreachable.
 
 ## Page access
 
-Glotterfly uses `activeTab` plus `scripting` for manual translation. The translation script is an unlisted WXT entrypoint injected only after a user action. The bootstrap does not request `<all_urls>`.
+Glotterfly uses `activeTab` plus `scripting` for manual translation. The translation script is an unlisted WXT entrypoint injected only after a user action. The extension does not request `<all_urls>`.
 
 ## Credential storage
 
-Production credential storage is unresolved by design. The SIWC feasibility spike may test `chrome.storage.session` for browser-session-only credentials because it is memory-backed across service-worker eviction, but that must not be described as production-compliant until OpenAI confirms the interpretation. `storage.local`, IndexedDB, CacheStorage, page storage, and sync storage are not acceptable token stores under the current design.
+Production credential storage is unresolved by design, and no live credential is stored today. A future feasibility step may test `chrome.storage.session` for browser-session-only credentials because it is memory-backed across service-worker eviction, but that must not be described as production-compliant until OpenAI confirms the interpretation. `storage.local`, IndexedDB, CacheStorage, page storage, and sync storage are not acceptable token stores under the current design.
 
 Ordinary non-secret settings may be stored in `storage.local`, including target language, display mode, selected model, opaque installation host identifier, and issued SIWC client identifier.
 
