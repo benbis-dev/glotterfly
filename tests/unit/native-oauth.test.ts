@@ -32,7 +32,8 @@ const CLIENT_ID = "synthetic-client";
 const ISSUER = "https://synthetic.invalid";
 const SUBJECT = "synthetic-subject";
 
-type IdentityMode = "ok" | "bad_nonce" | "wrong_audience" | "expired" | "bad_signature";
+type IdentityMode =
+  "ok" | "bad_nonce" | "wrong_audience" | "multi_audience" | "expired" | "bad_signature";
 type ExchangeMode = "ok" | "invalid_grant" | "drop" | "delay";
 
 let signingKey: CryptoKey;
@@ -243,7 +244,13 @@ class FakeProvider {
       })
         .setProtectedHeader({ alg: "RS256", kid: "synthetic-key" })
         .setIssuer(ISSUER)
-        .setAudience(this.identityMode === "wrong_audience" ? "other-client" : CLIENT_ID)
+        .setAudience(
+          this.identityMode === "wrong_audience"
+            ? "other-client"
+            : this.identityMode === "multi_audience"
+              ? [CLIENT_ID, "other-client"]
+              : CLIENT_ID,
+        )
         .setSubject(SUBJECT)
         .setIssuedAt(expired ? nowSeconds - 7_200 : nowSeconds)
         .setExpirationTime(expired ? nowSeconds - 3_600 : nowSeconds + 3_600)
@@ -317,7 +324,20 @@ async function makeSession(
             audience: clientId,
             requiredClaims: ["iss", "aud", "exp", "iat", "nonce", "sub"],
           });
-          if (payload["nonce"] !== nonce || typeof payload.sub !== "string" || !payload.sub) {
+          // Exact audience, mirroring packages/auth-siwc/src/oidc.ts:
+          // the jose audience option only checks membership, so a
+          // multi-audience token naming this client plus another
+          // would pass it. Only a scalar or singleton-array audience
+          // naming exactly this client is accepted.
+          const audienceOk =
+            payload.aud === clientId ||
+            (Array.isArray(payload.aud) && payload.aud.length === 1 && payload.aud[0] === clientId);
+          if (
+            !audienceOk ||
+            payload["nonce"] !== nonce ||
+            typeof payload.sub !== "string" ||
+            !payload.sub
+          ) {
             throw new Error("identity mismatch");
           }
           return { subject: payload.sub };
@@ -439,7 +459,8 @@ describe("synthetic native OAuth", () => {
     expect(callback.headers.get("referrer-policy")).toBe("no-referrer");
     expect(callback.headers.get("content-security-policy")).toBe("default-src 'none'");
     const page = await callback.text();
-    expect(page).toContain("Sign-in complete");
+    expect(page).toContain("Callback received");
+    expect(page).not.toContain("Sign-in complete");
     expect(page).not.toContain(state);
     expect(page).not.toContain("synthetic-code");
 
@@ -794,24 +815,27 @@ describe("synthetic native OAuth", () => {
     expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
   });
 
-  it.each<IdentityMode>(["bad_nonce", "wrong_audience", "expired", "bad_signature"])(
-    "fails the identity gate on %s",
-    async (mode) => {
-      const provider = new FakeProvider();
-      provider.identityMode = mode;
-      const session = await makeSession({}, provider);
-      const { pending, authorizeUrl } = await startAuth(session);
-      await driveBrowser(authorizeUrl);
-      await pending;
-      expect(terminal(session.messages, "a1")).toMatchObject({
-        terminal: "failed",
-        code: "auth_identity_failed",
-      });
-      expect(provider.tokenHits).toBe(1);
-      await session.host.handle({ v: 1, id: "s1", op: "status" });
-      expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
-    },
-  );
+  it.each<IdentityMode>([
+    "bad_nonce",
+    "wrong_audience",
+    "multi_audience",
+    "expired",
+    "bad_signature",
+  ])("fails the identity gate on %s", async (mode) => {
+    const provider = new FakeProvider();
+    provider.identityMode = mode;
+    const session = await makeSession({}, provider);
+    const { pending, authorizeUrl } = await startAuth(session);
+    await driveBrowser(authorizeUrl);
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "failed",
+      code: "auth_identity_failed",
+    });
+    expect(provider.tokenHits).toBe(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
+  });
 
   it("fails when the granted scope lacks the direct scope", async () => {
     const provider = new FakeProvider();
@@ -904,5 +928,309 @@ describe("synthetic native OAuth", () => {
       { id: "a2", code: "auth_unavailable", terminal: "failed_before_start" },
     ]);
     host.dispose();
+  });
+  it("never opens the browser when cancel lands while the listener binds", async () => {
+    const session = await makeSession();
+    // No await between start and cancel: the cancel aborts the attempt
+    // while run() is still awaiting server.listen, before any opener
+    // side effect may happen.
+    const pending = session.host.handle({ v: 1, id: "a1", op: "auth.start" });
+    await session.host.handle({ v: 1, id: "c1", op: "auth.cancel" });
+    await pending;
+    expect(terminal(session.messages, "c1")).toMatchObject({ outcome: "cancelled" });
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "cancelled",
+      code: "auth_cancelled",
+    });
+    expect(session.browser.urls).toHaveLength(0);
+    expect(session.provider.authorizeHits).toBe(0);
+    expect(session.provider.tokenHits).toBe(0);
+  });
+
+  it("never opens the browser for an attempt replaced while its listener binds", async () => {
+    const session = await makeSession();
+    const first = session.host.handle({ v: 1, id: "a1", op: "auth.start" });
+    const second = session.host.handle({ v: 1, id: "a2", op: "auth.start" });
+    const authorizeUrl = await session.browser.urlAt(0);
+    await first;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "cancelled",
+      code: "auth_replaced",
+    });
+    const callback = await driveBrowser(authorizeUrl);
+    expect(callback.status).toBe(200);
+    await second;
+    expect(terminal(session.messages, "a2")).toMatchObject({ terminal: "completed" });
+    // Only the replacement attempt ever opened the browser.
+    expect(session.browser.urls).toHaveLength(1);
+    expect(session.provider.tokenHits).toBe(1);
+  });
+
+  it("bounds a noncooperative exchange at the deadline as outcome_unknown", async () => {
+    const provider = new FakeProvider();
+    let exchangeCalls = 0;
+    const session = await makeSession(
+      {
+        exchangeTimeoutMs: 250,
+        provider: {
+          clientId: CLIENT_ID,
+          get authorizationEndpoint(): string {
+            return provider.authorizationEndpoint;
+          },
+          exchange: () => {
+            exchangeCalls += 1;
+            // Never settles and ignores the abort signal entirely.
+            return new Promise<never>(() => undefined);
+          },
+        },
+      },
+      provider,
+    );
+    const { pending, authorizeUrl } = await startAuth(session);
+    const callback = await driveBrowser(authorizeUrl);
+    expect(callback.status).toBe(200);
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "outcome_unknown",
+      code: "auth_exchange_unknown",
+    });
+    expect(session.messages.filter((m) => m.id === "a1")).toHaveLength(1);
+    expect(exchangeCalls).toBe(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
+  });
+
+  it("cancels a noncooperative exchange without waiting for the deadline", async () => {
+    const provider = new FakeProvider();
+    let exchangeCalls = 0;
+    let entered: () => void = () => undefined;
+    const exchangeEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const session = await makeSession(
+      {
+        exchangeTimeoutMs: 5_000,
+        provider: {
+          clientId: CLIENT_ID,
+          get authorizationEndpoint(): string {
+            return provider.authorizationEndpoint;
+          },
+          exchange: () => {
+            exchangeCalls += 1;
+            entered();
+            return new Promise<never>(() => undefined);
+          },
+        },
+      },
+      provider,
+    );
+    const { pending, authorizeUrl } = await startAuth(session);
+    await driveBrowser(authorizeUrl);
+    await exchangeEntered;
+    await session.host.handle({ v: 1, id: "c1", op: "auth.cancel" });
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "cancelled",
+      code: "auth_cancelled",
+    });
+    expect(session.messages.filter((m) => m.id === "a1")).toHaveLength(1);
+    expect(exchangeCalls).toBe(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
+  });
+
+  it("bounds a noncooperative identity validator at the deadline", async () => {
+    let validatorCalls = 0;
+    const session = await makeSession({
+      exchangeTimeoutMs: 250,
+      validateIdentity: () => {
+        validatorCalls += 1;
+        return new Promise<never>(() => undefined);
+      },
+    });
+    const { pending, authorizeUrl } = await startAuth(session);
+    await driveBrowser(authorizeUrl);
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "failed",
+      code: "auth_identity_failed",
+    });
+    expect(session.messages.filter((m) => m.id === "a1")).toHaveLength(1);
+    expect(validatorCalls).toBe(1);
+    expect(session.provider.tokenHits).toBe(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
+  });
+
+  it("cancels a noncooperative identity validator without waiting for the deadline", async () => {
+    let entered: () => void = () => undefined;
+    const validatorEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const session = await makeSession({
+      exchangeTimeoutMs: 5_000,
+      validateIdentity: () => {
+        entered();
+        return new Promise<never>(() => undefined);
+      },
+    });
+    const { pending, authorizeUrl } = await startAuth(session);
+    await driveBrowser(authorizeUrl);
+    await validatorEntered;
+    await session.host.handle({ v: 1, id: "c1", op: "auth.cancel" });
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "cancelled",
+      code: "auth_cancelled",
+    });
+    expect(session.messages.filter((m) => m.id === "a1")).toHaveLength(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
+  });
+
+  it("rejects alternate raw callback paths without consuming the attempt", async () => {
+    const session = await makeSession();
+    const { pending, authorizeUrl } = await startAuth(session);
+    const { redirectUri, state } = callbackParts(authorizeUrl);
+    const port = Number(new URL(redirectUri).port);
+    // Raw request targets a normalizing URL parser would rewrite into
+    // the exact callback path, plus absolute-form and alternate forms.
+    // None may consume the attempt or reach exchange.
+    for (const path of [
+      `/other/../auth/callback?code=x&state=${state}`,
+      `/auth/callback/../callback?code=x&state=${state}`,
+      `/auth/./callback?code=x&state=${state}`,
+      `http://127.0.0.1:${String(port)}/auth/callback?code=x&state=${state}`,
+      `//auth/callback?code=x&state=${state}`,
+      `/auth/callback/?code=x&state=${state}`,
+    ]) {
+      const response = await rawRequest({ port, method: "GET", path });
+      expect(response.status).toBe(400);
+      expect(response.body).not.toContain("Callback received");
+    }
+    expect(session.provider.tokenHits).toBe(0);
+    const callback = await driveBrowser(authorizeUrl);
+    expect(callback.status).toBe(200);
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({ terminal: "completed" });
+    expect(session.provider.tokenHits).toBe(1);
+  });
+
+  it("callback page stays neutral when later gates fail", async () => {
+    const cases: { configure: (provider: FakeProvider) => void; code: string }[] = [
+      {
+        configure: (provider) => {
+          provider.scope = "openid profile";
+        },
+        code: "auth_scope_missing",
+      },
+      {
+        configure: (provider) => {
+          provider.identityMode = "bad_nonce";
+        },
+        code: "auth_identity_failed",
+      },
+      {
+        configure: (provider) => {
+          provider.exchangeMode = "invalid_grant";
+        },
+        code: "auth_exchange_rejected",
+      },
+    ];
+    for (const { configure, code } of cases) {
+      const provider = new FakeProvider();
+      configure(provider);
+      const session = await makeSession({}, provider);
+      const { pending, authorizeUrl } = await startAuth(session);
+      const callback = await driveBrowser(authorizeUrl);
+      expect(callback.status).toBe(200);
+      const page = await callback.text();
+      // The page is served before exchange, identity and scope gates
+      // run, so it must not claim success.
+      expect(page).toContain("Callback received");
+      expect(page).not.toContain("Sign-in complete");
+      await pending;
+      expect(terminal(session.messages, "a1")).toMatchObject({ terminal: "failed", code });
+      await session.host.handle({ v: 1, id: "s1", op: "status" });
+      expect(terminal(session.messages, "s1")).toMatchObject({ signedIn: false });
+    }
+  });
+
+  it("cancel after identity validation resolves cannot commit signed-in state", async () => {
+    // Deterministic commit race: the validator schedules the cancel
+    // two microtasks out, so it lands after the flow's own aborted
+    // check but before the host commits the completed outcome.
+    let sessionRef: Session | null = null;
+    let scheduled = false;
+    const session = await makeSession({
+      validateIdentity: () => {
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            queueMicrotask(() => {
+              void sessionRef?.host.handle({ v: 1, id: "c1", op: "auth.cancel" });
+            });
+          });
+        }
+        return Promise.resolve({ subject: SUBJECT });
+      },
+    });
+    sessionRef = session;
+    const { pending, authorizeUrl } = await startAuth(session);
+    await driveBrowser(authorizeUrl);
+    await pending;
+    expect(terminal(session.messages, "c1")).toMatchObject({ outcome: "cancelled" });
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "cancelled",
+      code: "auth_cancelled",
+    });
+    expect(session.messages.filter((m) => m.id === "a1")).toHaveLength(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({
+      signedIn: false,
+      authPending: false,
+    });
+  });
+
+  it("replacement after identity validation resolves cannot commit signed-in state", async () => {
+    let sessionRef: Session | null = null;
+    let scheduled = false;
+    const replacementRef: { pending: Promise<void> | null } = { pending: null };
+    const session = await makeSession({
+      validateIdentity: () => {
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            queueMicrotask(() => {
+              replacementRef.pending =
+                sessionRef?.host.handle({ v: 1, id: "a2", op: "auth.start" }) ?? null;
+            });
+          });
+        }
+        return Promise.resolve({ subject: SUBJECT });
+      },
+    });
+    sessionRef = session;
+    const { pending, authorizeUrl } = await startAuth(session);
+    await driveBrowser(authorizeUrl);
+    await pending;
+    expect(terminal(session.messages, "a1")).toMatchObject({
+      terminal: "cancelled",
+      code: "auth_replaced",
+    });
+    expect(session.messages.filter((m) => m.id === "a1")).toHaveLength(1);
+    const replacementUrl = await session.browser.urlAt(1);
+    await session.host.handle({ v: 1, id: "s1", op: "status" });
+    expect(terminal(session.messages, "s1")).toMatchObject({
+      signedIn: false,
+      authPending: true,
+    });
+    const callback = await driveBrowser(replacementUrl);
+    expect(callback.status).toBe(200);
+    if (replacementRef.pending === null) throw new Error("replacement attempt did not start");
+    await replacementRef.pending;
+    expect(terminal(session.messages, "a2")).toMatchObject({ terminal: "completed" });
+    await session.host.handle({ v: 1, id: "s2", op: "status" });
+    expect(terminal(session.messages, "s2")).toMatchObject({ signedIn: true });
   });
 });

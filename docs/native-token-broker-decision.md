@@ -163,7 +163,11 @@ Included:
   IPC carries only a bounded signed-in flag and fixed outcome codes.
 - Callback admission is distinct from the extension DNR callback path
   and leaves its strict admission untouched. Method, Host header,
-  fixed path, target size and body absence are validated. Only
+  fixed path, target size and body absence are validated. The raw
+  request target must be the exact origin-form callback path before
+  any URL parsing, so dot-segment, alternate and absolute-form
+  targets that a normalizing parser would rewrite are rejected
+  without consuming the attempt. Only
   exactly one matching state can consume the attempt: wrong, missing
   or duplicate state, and every other non-matching request, is a
   bounded bad attempt that does not consume it. A matching state with
@@ -171,20 +175,31 @@ Included:
   closed and consumes it. Bad attempts and total wait are bounded.
 - The callback page is a fixed generic message with no-store,
   no-referrer and a `default-src 'none'` policy, echoing no code,
-  state or provider text. The listener closes on completion, denial,
+  state or provider text. It is served before exchange, identity
+  and scope gates run, so it stays neutral (callback received,
+  return to the app for the result) and never claims success early.
+  The listener closes on completion, denial,
   malformed callback, attempt cap, timeout, `auth.cancel`, logout,
   replacement, port disconnect and host death, before any exchange.
 - Exactly one exchange per code, bound to the exact redirect URI,
   client ID and PKCE verifier. A definitive rejection is `failed`; a
   transport failure or exchange timeout is `outcome_unknown`; neither
-  is retried. The token response shape is strictly validated, the
+  is retried. Cancel and the exchange deadline bound the exchange
+  await itself, and identity validation separately, so a
+  noncooperative dependency that ignores its abort signal and never
+  settles still ends the attempt exactly once with any late value
+  discarded. The token response shape is strictly validated, the
   granted scope must include the direct scope, and identity is gated
   cryptographically through an injected validator (jose against a
   synthetic local JWKS in tests) checking signature, issuer, exact
   audience, expiry and nonce. Tokens and subject are discarded; the
   only retained state is an in-memory signed-in flag.
 - A second `auth.start` replaces a pending attempt and kills its
-  state. Translation interleaves with a pending attempt. A new
+  state. Cancel or replacement landing while the listener binds
+  never opens the browser, and the host rechecks attempt ownership
+  and the abort controller at the final state-commit boundary, so a
+  stale attempt cannot set the signed-in flag or claim completion.
+  Translation interleaves with a pending attempt. A new
   terminal state `failed` covers definitive failure after work
   started, distinct from `failed_before_start` and `outcome_unknown`.
 
@@ -195,7 +210,12 @@ cap, denial, seven matching-state malformed shapes, cancel, logout,
 dispose, timeout, replacement, port conflict, non-loopback endpoint
 refusal, browser-open failure, an opener that returns only after the
 callback arrived, definitive and unknown exchange
-outcomes, cancel during a hung exchange, four identity failures,
+outcomes, cancel during a hung exchange, noncooperative exchange
+and validator deadline and cancel bounds, alternate raw callback
+paths, a neutral callback page on later gate failures, cancel and
+replacement at the state-commit boundary, immediate cancel and
+replacement before browser open, five identity failures including
+multi-audience,
 missing direct scope, fresh transactions, provider-side exact
 redirect, client and PKCE binding with single presentation, and the
 no-seam session staying unavailable.

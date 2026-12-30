@@ -267,11 +267,22 @@ export class NativeHostSession {
       // The flow returns outcomes instead of throwing; anything that
       // still escapes is an unknown outcome, never a silent retry.
       outcome = { kind: "outcome_unknown", code: "auth_exchange_unknown" } as const;
-    } finally {
-      if (this.authInFlight === attempt) this.authInFlight = null;
     }
     if (this.disposed) return;
-    if (outcome.kind === "completed" && generation === this.generation) {
+    // Final state-commit boundary. Cancel, logout or replacement can
+    // land after identity validation resolves but before this
+    // continuation runs, so ownership and the controller are
+    // rechecked here, before the slot is cleared: a stale attempt
+    // cannot set signedIn or claim completion, and clearing only
+    // ever removes this attempt's own slot.
+    const stillOwner = this.authInFlight === attempt;
+    if (stillOwner) this.authInFlight = null;
+    if (
+      outcome.kind === "completed" &&
+      stillOwner &&
+      !controller.signal.aborted &&
+      generation === this.generation
+    ) {
       this.signedIn = true;
       this.complete(id, { signedIn: true, generation: this.generation });
       return;
@@ -282,7 +293,14 @@ export class NativeHostSession {
         : outcome.kind === "cancelled"
           ? "cancelled"
           : outcome.kind;
-    const code = outcome.kind === "completed" ? "auth_logout" : outcome.code;
+    const reason: unknown = controller.signal.reason;
+    const code =
+      outcome.kind === "completed"
+        ? typeof reason === "string" &&
+          ["auth_cancelled", "auth_logout", "auth_replaced", "auth_disposed"].includes(reason)
+          ? reason
+          : "auth_logout"
+        : outcome.code;
     this.completedIds.add(id);
     this.emit({
       v: 1,

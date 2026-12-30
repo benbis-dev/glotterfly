@@ -97,6 +97,7 @@ export interface SyntheticAuthConfig {
   /** Open the authorize URL in the system browser. Host-side only. */
   openBrowser: (url: string) => void | Promise<void>;
   timeoutMs?: number;
+  /** Bounds the exchange await and, separately, identity validation. */
   exchangeTimeoutMs?: number;
   maxBadAttempts?: number;
   /** Test-only port override for the conflict case. Default 0 (OS-assigned). */
@@ -311,6 +312,15 @@ export class SyntheticOAuthFlow {
     // attempt still ends through timeout, abort or callback.
     server.on("error", () => undefined);
 
+    // Cancellation or replacement can land while listen is pending.
+    // Recheck before building the authorize URL or opening the
+    // browser: an aborted attempt closes its listener and never
+    // produces the opener side effect.
+    if (aborted(signal)) {
+      closeListener();
+      return { kind: "cancelled", code: abortCode(signal) };
+    }
+
     const redirectUri = `http://127.0.0.1:${String(port)}${LOOPBACK_CALLBACK_PATH}`;
     const authorizeUrl = new URL(endpoint.toString());
     authorizeUrl.searchParams.set("response_type", "code");
@@ -359,6 +369,7 @@ export class SyntheticOAuthFlow {
     // a hung opener still ends through timeout or abort, and an
     // opener failure settles the attempt before start.
     void (async (): Promise<void> => {
+      if (aborted(signal)) return;
       try {
         await this.config.openBrowser(authorizeUrl.toString());
       } catch {
@@ -405,6 +416,16 @@ export class SyntheticOAuthFlow {
     if (req.headers.host !== `127.0.0.1:${String(port)}`) return bad;
     const target = req.url ?? "";
     if (target.length < 1 || target.length > MAX_CALLBACK_URL_CHARS) return bad;
+    // Exact raw origin-form path, checked before any URL parsing: a
+    // normalizing parser would rewrite dot-segment, alternate and
+    // absolute-form targets into the callback path, and admission
+    // must not depend on that rewriting. Only the exact path, alone
+    // or followed by a query, can proceed; fragments never belong in
+    // a request target.
+    if (target !== LOOPBACK_CALLBACK_PATH && !target.startsWith(`${LOOPBACK_CALLBACK_PATH}?`)) {
+      return bad;
+    }
+    if (target.includes("#")) return bad;
     const contentLength = req.headers["content-length"];
     if (contentLength !== undefined && contentLength !== "0") return bad;
     if (req.headers["transfer-encoding"] !== undefined) return bad;
@@ -462,10 +483,15 @@ export class SyntheticOAuthFlow {
     return { action: "exchange", code };
   }
 
-  /** Fixed generic page. Echoes no code, state or provider text. */
-  private respond(res: ServerResponse, status: number, completed: boolean): void {
-    const body = completed
-      ? "<!doctype html><title>Glotterfly</title><p>Sign-in complete. You can close this tab.</p>"
+  /**
+   * Fixed generic page. Echoes no code, state or provider text. The
+   * received page is served before exchange, identity and scope
+   * gates run, so it stays neutral and points back to the app for
+   * the actual result instead of claiming success early.
+   */
+  private respond(res: ServerResponse, status: number, received: boolean): void {
+    const body = received
+      ? "<!doctype html><title>Glotterfly</title><p>Callback received. Return to Glotterfly to see the sign-in result. You can close this tab.</p>"
       : "<!doctype html><title>Glotterfly</title><p>Sign-in was not completed.</p>";
     res.writeHead(status, {
       "Content-Type": "text/html; charset=utf-8",
@@ -487,56 +513,66 @@ export class SyntheticOAuthFlow {
     signal: AbortSignal,
   ): Promise<SyntheticAuthOutcome> {
     const { provider } = this.config;
-    const controller = new AbortController();
-    const onAbort = (): void => {
-      controller.abort();
-    };
     if (aborted(signal)) return { kind: "cancelled", code: abortCode(signal) };
-    signal.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => {
-      controller.abort();
-    }, this.exchangeTimeoutMs);
-    let raw: unknown;
-    try {
-      raw = await provider.exchange({
-        code,
-        codeVerifier: verifier,
-        redirectUri,
-        clientId: provider.clientId,
-        signal: controller.signal,
-      });
-    } catch (error) {
+    const controller = new AbortController();
+    // The deadline and cancel bound the await itself, not only a
+    // signal a cooperative dependency might honour: a noncooperative
+    // exchange that never settles still ends the attempt exactly
+    // once, and any late value is discarded.
+    const exchange = await boundedAwait(
+      signal,
+      this.exchangeTimeoutMs,
+      () =>
+        provider.exchange({
+          code,
+          codeVerifier: verifier,
+          redirectUri,
+          clientId: provider.clientId,
+          signal: controller.signal,
+        }),
+      () => {
+        controller.abort();
+      },
+    );
+    if (exchange.kind === "cancelled") return { kind: "cancelled", code: abortCode(signal) };
+    if (exchange.kind === "deadline") {
+      // The code may or may not have been redeemed. Report unknown
+      // and never retry; a fresh sign-in needs explicit user action.
+      return { kind: "outcome_unknown", code: "auth_exchange_unknown" };
+    }
+    if (exchange.kind === "error") {
       if (aborted(signal)) return { kind: "cancelled", code: abortCode(signal) };
-      if (error instanceof SyntheticExchangeError && error.definitive) {
+      if (exchange.error instanceof SyntheticExchangeError && exchange.error.definitive) {
         return { kind: "failed", code: "auth_exchange_rejected" };
       }
-      // Transport failure, exchange timeout or any other throw: the
-      // code may or may not have been redeemed. Report unknown and
-      // never retry; a fresh sign-in needs explicit user action.
+      // Transport failure or any other throw is likewise unknown.
       return { kind: "outcome_unknown", code: "auth_exchange_unknown" };
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
     }
     if (aborted(signal)) return { kind: "cancelled", code: abortCode(signal) };
 
-    const tokens = validateTokenResponse(raw);
+    const tokens = validateTokenResponse(exchange.value);
     if (tokens === null) return { kind: "failed", code: "auth_exchange_malformed" };
     const granted = new Set(tokens.scope.split(/\s+/u).filter(Boolean));
     if (!granted.has(NATIVE_REQUIRED_DIRECT_SCOPE)) {
       return { kind: "failed", code: "auth_scope_missing" };
     }
-    let subject: string;
-    try {
-      const identity = await this.config.validateIdentity({
-        idToken: tokens.idToken,
-        nonce,
-        clientId: provider.clientId,
-      });
-      subject = identity.subject;
-    } catch {
-      return { kind: "failed", code: "auth_identity_failed" };
-    }
+    // Identity validation gets the same bounded treatment: cancel
+    // settles as cancelled, the deadline fails closed, and a late
+    // validator result is discarded rather than committed.
+    const identity = await boundedAwait(
+      signal,
+      this.exchangeTimeoutMs,
+      () =>
+        this.config.validateIdentity({
+          idToken: tokens.idToken,
+          nonce,
+          clientId: provider.clientId,
+        }),
+      () => undefined,
+    );
+    if (identity.kind === "cancelled") return { kind: "cancelled", code: abortCode(signal) };
+    if (identity.kind !== "value") return { kind: "failed", code: "auth_identity_failed" };
+    const subject: unknown = identity.value.subject;
     if (typeof subject !== "string" || subject.length < 1 || subject.length > 256) {
       return { kind: "failed", code: "auth_identity_failed" };
     }
@@ -545,6 +581,67 @@ export class SyntheticOAuthFlow {
     // session is persisted and no inference is enabled by this slice.
     return { kind: "completed" };
   }
+}
+
+type BoundedOutcome<T> =
+  | { kind: "value"; value: T }
+  | { kind: "error"; error: unknown }
+  | { kind: "cancelled" }
+  | { kind: "deadline" };
+
+/**
+ * Await one injected dependency with a hard settlement bound. Cancel
+ * and the deadline settle the wait even when the dependency ignores
+ * its abort signal and never resolves; onInterrupt still fires so a
+ * cooperative dependency can stop. Settlement is exactly once, late
+ * values and late rejections are discarded (handlers stay attached,
+ * so a late rejection is never unhandled), and an already-aborted
+ * attempt never starts the dependency at all.
+ */
+function boundedAwait<T>(
+  signal: AbortSignal,
+  timeoutMs: number,
+  start: () => Promise<T>,
+  onInterrupt: () => void,
+): Promise<BoundedOutcome<T>> {
+  if (aborted(signal)) {
+    onInterrupt();
+    return Promise.resolve({ kind: "cancelled" });
+  }
+  return new Promise<BoundedOutcome<T>>((resolve) => {
+    let settled = false;
+    const finish = (outcome: BoundedOutcome<T>): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => {
+      onInterrupt();
+      finish({ kind: "deadline" });
+    }, timeoutMs);
+    const onAbort = (): void => {
+      onInterrupt();
+      finish({ kind: "cancelled" });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    let started: Promise<T>;
+    try {
+      started = start();
+    } catch (error) {
+      finish({ kind: "error", error });
+      return;
+    }
+    started.then(
+      (value) => {
+        finish({ kind: "value", value });
+      },
+      (error: unknown) => {
+        finish({ kind: "error", error });
+      },
+    );
+  });
 }
 
 const ABORT_CODES = new Set(["auth_cancelled", "auth_logout", "auth_replaced", "auth_disposed"]);
