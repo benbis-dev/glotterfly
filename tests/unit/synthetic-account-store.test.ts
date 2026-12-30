@@ -213,6 +213,133 @@ describe("synthetic account store", () => {
     expect(simulations).toBe(0);
   });
 
+  it("fences pending sign-ins on explicit logout from absent and already signed-out states", async () => {
+    // Absent store: the attempt captures revision 0 and no host,
+    // then an explicit logout must still advance a durable fence.
+    const absentDir = tempDir();
+    const absent = makeStore(absentDir);
+    const absentFence = absent.status();
+    expect(absentFence).toMatchObject({ revision: 0, hostId: null });
+    expect(await absent.signOut()).toEqual({ outcome: "already_signed_out", generation: 0 });
+    expect(absent.status().revision).toBeGreaterThan(absentFence.revision);
+    expect(absent.status().hostId).not.toBeNull();
+    await expect(
+      absent.signIn(
+        { clientId: CLIENT, subject: SUBJECT_A },
+        { expectedRevision: absentFence.revision, expectedHostId: absentFence.hostId },
+      ),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(absent.status().state).toBe("signed_out");
+    // A fresh attempt capturing the post-logout fence still works.
+    const fresh = absent.status();
+    await absent.signIn(
+      { clientId: CLIENT, subject: SUBJECT_A },
+      { expectedRevision: fresh.revision, expectedHostId: fresh.hostId },
+    );
+    expect(absent.status().state).toBe("signed_in");
+
+    // Already signed out after a prior logout: a second explicit
+    // logout fences an attempt captured before it.
+    const dir = tempDir();
+    const store = makeStore(dir);
+    await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    await store.signOut();
+    const fence = store.status();
+    expect(await store.signOut()).toEqual({ outcome: "already_signed_out", generation: 0 });
+    expect(store.status().revision).toBeGreaterThan(fence.revision);
+    await expect(
+      store.signIn(
+        { clientId: CLIENT, subject: SUBJECT_A },
+        { expectedRevision: fence.revision, expectedHostId: fence.hostId },
+      ),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(store.status().state).toBe("signed_out");
+  });
+
+  it("binds authority and the sign-in fence to the host installation epoch", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    const first = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const oldFence = store.status();
+    expect(first.authority.hostId).toBe(oldFence.hostId);
+
+    // Documented reset: delete the disposable directory. A pending
+    // sign-in fenced to the old installation cannot commit into the
+    // absent store, and the same client and subject signing in to
+    // the freshly created host gets a distinct epoch at the same
+    // generation.
+    rmSync(dir, { recursive: true, force: true });
+    await expect(
+      store.signIn({ clientId: CLIENT, subject: SUBJECT_A }, { expectedHostId: oldFence.hostId }),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    const recreated = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(recreated.generation).toBe(1);
+    expect(recreated.authority.hostId).not.toBe(first.authority.hostId);
+    expect(recreated.authority).not.toEqual(first.authority);
+
+    // The old authority cannot refresh the new host, and the
+    // simulation never runs for it.
+    let simulations = 0;
+    await expect(
+      store.refresh(first.authority, () => {
+        simulations += 1;
+        return Promise.resolve("ok");
+      }),
+    ).rejects.toMatchObject({ code: "stale_generation" });
+    expect(simulations).toBe(0);
+    // Positive control: the new host authority refreshes.
+    await expect(
+      store.refresh(recreated.authority, () => Promise.resolve("ok")),
+    ).resolves.toMatchObject({ outcome: "refreshed", generation: 2 });
+  });
+
+  it("settles cancelled when cancellation lands after the refresh step settles", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    const signedIn = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const controller = new AbortController();
+    // The simulated step resolves ok and queues the abort as a
+    // microtask, so cancellation lands after the bounded wait
+    // settles but before the refresh continuation commits.
+    const result = await store.refresh(
+      signedIn.authority,
+      () => {
+        queueMicrotask(() => {
+          controller.abort();
+        });
+        return Promise.resolve("ok");
+      },
+      { signal: controller.signal },
+    );
+    expect(result).toEqual({ outcome: "cancelled", generation: 1, requiresRelogin: true });
+    expect(store.status()).toMatchObject({
+      state: "uncertain_requires_relogin",
+      signedIn: false,
+      requiresRelogin: true,
+      authority: null,
+    });
+  });
+
+  it("fails closed when a lock waiter wakes after its deadline and the lock is gone", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const lockPath = join(dir, "synthetic-account-store.lock");
+    writeFileSync(lockPath, "other-owner\n", "utf8");
+    const waiter = makeStore(dir, { lockTimeoutMs: 15 });
+    const waiting = waiter.signOut();
+    // Hold the event loop well past the waiter's deadline so its
+    // poll timer wakes late, then remove the lock before it can
+    // retry. The late wake must fail closed, not acquire and commit.
+    const blockedUntil = Date.now() + 65;
+    while (Date.now() < blockedUntil) {
+      // Busy hold: timers cannot fire during this loop.
+    }
+    rmSync(lockPath);
+    await expect(waiting).rejects.toMatchObject({ code: "store_lock_contended" });
+    expect(store.status()).toMatchObject({ state: "signed_in", signedIn: true, generation: 1 });
+  });
+
   it("refreshes once per generation and settles revoked, unknown and cancelled truthfully", async () => {
     const dir = tempDir();
     const store = makeStore(dir, { operationTimeoutMs: 200 });

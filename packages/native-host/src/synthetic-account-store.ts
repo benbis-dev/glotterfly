@@ -92,6 +92,14 @@ export interface SyntheticSessionAuthority {
   clientId: string;
   subject: string;
   generation: number;
+  /**
+   * Persisted host/installation epoch this authority was issued
+   * under. Deleting the disposable directory and signing in again
+   * creates a distinct host, so an authority from the previous
+   * installation can never act on the new one even when client,
+   * subject and generation all coincide. Host-side only.
+   */
+  hostId: string;
 }
 
 export type SyntheticAccountState =
@@ -107,6 +115,14 @@ export interface SyntheticAccountSnapshot {
   revision: number;
   /** True once a stable synthetic host identity has been created. */
   hostBound: boolean;
+  /**
+   * Persisted host/installation epoch, or null before creation.
+   * Host-side only, like authority: a pending sign-in captures it
+   * with the revision so its commit is fenced to this exact
+   * installation, not merely to a revision number another
+   * installation could also reach. Never serialise into IPC.
+   */
+  hostId: string | null;
   /** Host-side only. Never serialise this into an IPC message. */
   authority: SyntheticSessionAuthority | null;
 }
@@ -460,6 +476,7 @@ export class SyntheticAccountStore {
         generation: 0,
         revision: 0,
         hostBound: false,
+        hostId: null,
         authority: null,
       };
     }
@@ -471,6 +488,7 @@ export class SyntheticAccountStore {
         generation: 0,
         revision: 0,
         hostBound: false,
+        hostId: null,
         authority: null,
       };
     }
@@ -492,10 +510,12 @@ export class SyntheticAccountStore {
         generation: state.pendingOperation.baseGeneration,
         revision: state.revision,
         hostBound: true,
+        hostId: state.hostId,
         authority: {
           clientId: state.pendingOperation.clientId,
           subject: state.pendingOperation.subject,
           generation: state.pendingOperation.baseGeneration,
+          hostId: state.hostId,
         },
       };
     }
@@ -514,6 +534,7 @@ export class SyntheticAccountStore {
         generation: 0,
         revision: state.revision,
         hostBound: true,
+        hostId: state.hostId,
         authority: null,
       };
     }
@@ -524,10 +545,12 @@ export class SyntheticAccountStore {
       generation: active.generation,
       revision: state.revision,
       hostBound: true,
+      hostId: state.hostId,
       authority: {
         clientId: active.clientId,
         subject: active.subject,
         generation: active.generation,
+        hostId: state.hostId,
       },
     };
   }
@@ -546,11 +569,21 @@ export class SyntheticAccountStore {
    * expectedRevision binds the commit to the store state observed
    * when the sign-in attempt started. If a logout, refresh or other
    * sign-in landed in between, the commit is stale and refused
-   * instead of resurrecting a session after logout.
+   * instead of resurrecting a session after logout. Every explicit
+   * logout advances that fence durably, including from an absent or
+   * already signed-out store. expectedHostId binds the same commit
+   * to the exact host/installation epoch observed at attempt start
+   * (null when no store existed yet), so deleting and recreating
+   * the disposable directory cannot satisfy a fence captured under
+   * the previous installation by reaching the same revision.
    */
   async signIn(
     identity: SyntheticValidatedIdentity,
-    options: { expectedRevision?: number; signal?: AbortSignal } = {},
+    options: {
+      expectedRevision?: number;
+      expectedHostId?: string | null;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<SyntheticSignInResult> {
     if (!validIdentity(identity)) {
       throw new SyntheticAccountStoreError("store_unavailable");
@@ -559,7 +592,14 @@ export class SyntheticAccountStore {
       throw new SyntheticAccountStoreError("client_binding_mismatch");
     }
     return this.withLock(options.signal, () => {
-      const state = this.readState() ?? this.initialState();
+      const existing = this.readState();
+      if (
+        options.expectedHostId !== undefined &&
+        (existing?.hostId ?? null) !== options.expectedHostId
+      ) {
+        throw new SyntheticAccountStoreError("stale_revision");
+      }
+      const state = existing ?? this.initialState();
       this.assertBinding(state);
       if (options.expectedRevision !== undefined && state.revision !== options.expectedRevision) {
         throw new SyntheticAccountStoreError("stale_revision");
@@ -596,6 +636,7 @@ export class SyntheticAccountStore {
           clientId: record.clientId,
           subject: record.subject,
           generation: record.generation,
+          hostId: state.hostId,
         },
         generation: record.generation,
         revision: state.revision,
@@ -651,7 +692,8 @@ export class SyntheticAccountStore {
       }
       if (
         authority.clientId !== this.expectedClientId ||
-        authority.generation !== record.generation
+        authority.generation !== record.generation ||
+        authority.hostId !== state.hostId
       ) {
         throw new SyntheticAccountStoreError("stale_generation");
       }
@@ -676,7 +718,13 @@ export class SyntheticAccountStore {
         },
       );
 
-      if (simulated.kind === "value" && simulated.value === "ok") {
+      // Cancellation can land after the bounded wait settles with a
+      // value but before this continuation runs. Recheck it before
+      // any final commit: a cancelled refresh settles uncertain
+      // below and never reports refreshed or revoked success.
+      const cancelledAfterSettle = simulated.kind === "value" && options.signal?.aborted === true;
+
+      if (simulated.kind === "value" && simulated.value === "ok" && !cancelledAfterSettle) {
         record.generation += 1;
         record.refreshCount += 1;
         state.pendingOperation = null;
@@ -700,12 +748,13 @@ export class SyntheticAccountStore {
             clientId: record.clientId,
             subject: record.subject,
             generation: record.generation,
+            hostId: state.hostId,
           },
           generation: record.generation,
         } as const;
       }
 
-      if (simulated.kind === "value" && simulated.value === "revoked") {
+      if (simulated.kind === "value" && simulated.value === "revoked" && !cancelledAfterSettle) {
         record.generation += 1;
         record.state = "revoked";
         state.activeAccount = null;
@@ -739,7 +788,7 @@ export class SyntheticAccountStore {
         // Pending intent remains on disk, which reads as uncertain
         // too. Either way the outcome below stays truthful.
       }
-      if (simulated.kind === "cancelled") {
+      if (simulated.kind === "cancelled" || cancelledAfterSettle) {
         return { outcome: "cancelled", generation: baseGeneration, requiresRelogin: true } as const;
       }
       return {
@@ -764,7 +813,16 @@ export class SyntheticAccountStore {
   async signOut(options: { signal?: AbortSignal } = {}): Promise<SyntheticSignOutResult> {
     return this.withLock(options.signal, () => {
       const state = this.readState();
-      if (state === null) return { outcome: "already_signed_out", generation: 0 } as const;
+      if (state === null) {
+        // An explicit logout is a durable fence even when no store
+        // exists yet: create the signed-out state so a sign-in
+        // attempt that captured revision 0 before this logout
+        // commits stale instead of signing in after it.
+        const initial = this.initialState();
+        initial.revision += 1;
+        this.writeState(initial);
+        return { outcome: "already_signed_out", generation: 0 } as const;
+      }
       this.assertBinding(state);
       if (state.pendingOperation !== null) {
         const generation = state.pendingOperation.baseGeneration;
@@ -784,6 +842,11 @@ export class SyntheticAccountStore {
       if (active === undefined) {
         const generation = this.clearUncertain(state);
         if (generation === 0) {
+          // Already signed out still advances the durable fence, so
+          // a pending sign-in captured before this explicit logout
+          // cannot commit after it.
+          state.revision += 1;
+          this.writeState(state);
           return { outcome: "already_signed_out", generation: 0 } as const;
         }
         state.revision += 1;
@@ -1010,9 +1073,17 @@ export class SyntheticAccountStore {
   ): Promise<T> {
     this.ensureDirectory();
     const nonce = randomBytes(16).toString("base64url");
-    const deadline = Date.now() + this.lockTimeoutMs;
+    // Monotonic bound: a delayed wake after the deadline must fail
+    // closed before trying to acquire again, even if the lock was
+    // removed while this waiter was asleep. The first attempt is
+    // always allowed, so a zero timeout still tries once.
+    const deadline = performance.now() + this.lockTimeoutMs;
+    let contended = false;
     for (;;) {
       if (signal?.aborted) throw new SyntheticAccountStoreError("cancelled");
+      if (contended && performance.now() >= deadline) {
+        throw new SyntheticAccountStoreError("store_lock_contended");
+      }
       let fd: number;
       try {
         fd = openSync(this.lockPath, "wx", 0o600);
@@ -1020,10 +1091,12 @@ export class SyntheticAccountStore {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
           throw new SyntheticAccountStoreError("store_unavailable");
         }
-        if (Date.now() >= deadline) {
+        contended = true;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
           throw new SyntheticAccountStoreError("store_lock_contended");
         }
-        await sleep(Math.min(LOCK_POLL_MS, Math.max(1, deadline - Date.now())), signal);
+        await sleep(Math.min(LOCK_POLL_MS, Math.max(1, remaining)), signal);
         continue;
       }
       try {
