@@ -274,4 +274,86 @@ describe("callback lifecycle", () => {
       ),
     ).rejects.toThrow("not the loopback callback");
   });
+
+  it("cancel during install removes the rule once install finishes", async () => {
+    let resolveInstall: () => void = () => undefined;
+    const dnr = fakeDnr({
+      updateSessionRules: vi.fn<DnrApi["updateSessionRules"]>(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveInstall = resolve;
+          }),
+      ),
+    });
+    const lifecycle = new CallbackLifecycle({ dnr, timers: fakeTimers().timers });
+    const beginning = lifecycle.begin(transaction(), {
+      extensionCallbackUrl: "chrome-extension://example/oauth-callback.html",
+      timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => {
+      expect(dnr.updateSessionRules).toHaveBeenCalledTimes(1);
+    });
+    const cancelling = lifecycle.cancel();
+    dnr.updateSessionRules.mockResolvedValue(undefined);
+    resolveInstall();
+    await beginning;
+    await cancelling;
+    expect(lifecycle.active).toBe(false);
+    expect(dnr.updateSessionRules).toHaveBeenLastCalledWith({ removeRuleIds: [7001] });
+  });
+
+  it("refuses a replacement attempt while removal is still in flight", async () => {
+    const dnr = fakeDnr();
+    const { lifecycle } = await begun(dnr);
+    let resolveRemoval: () => void = () => undefined;
+    dnr.updateSessionRules.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRemoval = resolve;
+        }),
+    );
+    const consuming = lifecycle.consume(CALLBACK);
+    await expect(
+      lifecycle.begin(transaction(), {
+        extensionCallbackUrl: "chrome-extension://example/oauth-callback.html",
+        timeoutMs: 60_000,
+      }),
+    ).rejects.toThrow("already active");
+    resolveRemoval();
+    await expect(consuming).resolves.toMatchObject({ code: "abc" });
+    await lifecycle.begin(transaction(), {
+      extensionCallbackUrl: "chrome-extension://example/oauth-callback.html",
+      timeoutMs: 60_000,
+    });
+    expect(lifecycle.active).toBe(true);
+  });
+
+  it("rejects a wrong-origin callback without consuming the attempt", async () => {
+    const { lifecycle, dnr } = await begun();
+    await expect(
+      lifecycle.consume(
+        `chrome-extension://other/oauth-callback.html?code=fake&state=${STATE}&client_id=synthetic-client`,
+      ),
+    ).rejects.toThrow("expected extension page");
+    expect(lifecycle.active).toBe(true);
+    expect(dnr.updateSessionRules).toHaveBeenCalledTimes(1);
+    await expect(lifecycle.consume(CALLBACK)).resolves.toMatchObject({ code: "abc" });
+  });
+
+  it("rejects wrong or ambiguous state without side effects, even when malformed", async () => {
+    const { lifecycle, dnr } = await begun();
+    await expect(
+      lifecycle.consume(
+        "chrome-extension://example/oauth-callback.html?code=abc&state=wrong&unexpected=1",
+      ),
+    ).rejects.toThrow("OAuth state mismatch");
+    await expect(
+      lifecycle.consume(
+        `chrome-extension://example/oauth-callback.html?code=abc&state=${STATE}&state=wrong`,
+      ),
+    ).rejects.toThrow("OAuth state mismatch");
+    expect(lifecycle.active).toBe(true);
+    expect(dnr.updateSessionRules).toHaveBeenCalledTimes(1);
+    await expect(lifecycle.consume(CALLBACK)).resolves.toMatchObject({ code: "abc" });
+  });
 });

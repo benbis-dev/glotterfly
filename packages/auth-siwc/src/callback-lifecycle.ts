@@ -45,6 +45,22 @@ const defaultTimers: CallbackLifecycleTimers = {
   },
 };
 
+function validatedExtensionCallback(extensionCallbackUrl: string): URL {
+  const url = new URL(extensionCallbackUrl);
+  if (
+    url.protocol !== "chrome-extension:" ||
+    !url.hostname ||
+    url.port ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("Expected OAuth callback must be an extension page URL");
+  }
+  return url;
+}
+
 function loopbackPort(transaction: AuthorizationTransaction): number {
   const url = new URL(transaction.redirectUri);
   if (
@@ -68,8 +84,18 @@ export class CallbackLifecycle {
   readonly #onTimeout: (() => void) | undefined;
   readonly #onCleanupError: ((error: unknown) => void) | undefined;
 
-  #active: { transaction: AuthorizationTransaction; expiresAt: number } | null = null;
-  #starting = false;
+  #active: {
+    transaction: AuthorizationTransaction;
+    expiresAt: number;
+    callbackUrl: URL;
+  } | null = null;
+  // In-flight transitions. A cleanup in flight is not idle: begin()
+  // is refused until removal completes, and cancel()/reconcile()/
+  // consume() serialize behind a start still installing the rule, so
+  // a cancel issued during install cannot be undone by the install
+  // finishing afterwards.
+  #starting: Promise<void> | null = null;
+  #finishing: Promise<void> | null = null;
   #timer: unknown = null;
   // Set when rule removal failed, so a leftover rule may still exist.
   // A replacement attempt is refused until reconciliation verifies
@@ -94,7 +120,7 @@ export class CallbackLifecycle {
    * active and no timer runs.
    */
   async begin(transaction: AuthorizationTransaction, options: BeginCallbackOptions): Promise<void> {
-    if (this.#active !== null || this.#starting) {
+    if (this.#active !== null || this.#starting !== null || this.#finishing !== null) {
       throw new Error("An authorization callback attempt is already active");
     }
     if (this.#orphanRule) {
@@ -108,18 +134,21 @@ export class CallbackLifecycle {
       throw new Error("Callback timeout must be positive and at most 15 minutes");
     }
     const port = loopbackPort(transaction);
+    const callbackUrl = validatedExtensionCallback(options.extensionCallbackUrl);
 
-    this.#starting = true;
-    try {
+    const start = (async () => {
       await installLoopbackIntercept(this.#dnr, port, options.extensionCallbackUrl);
+      this.#active = { transaction, expiresAt: this.#now() + options.timeoutMs, callbackUrl };
+      this.#timer = this.#timers.setTimeout(() => {
+        void this.#expire();
+      }, options.timeoutMs);
+    })();
+    this.#starting = start;
+    try {
+      await start;
     } finally {
-      this.#starting = false;
+      if (this.#starting === start) this.#starting = null;
     }
-
-    this.#active = { transaction, expiresAt: this.#now() + options.timeoutMs };
-    this.#timer = this.#timers.setTimeout(() => {
-      void this.#expire();
-    }, options.timeoutMs);
   }
 
   /**
@@ -131,6 +160,7 @@ export class CallbackLifecycle {
    * redirect a future callback.
    */
   async consume(callbackUrl: string): Promise<ParsedAuthorizationCallback> {
+    await this.#awaitTransitions();
     const active = this.#active;
     if (active === null) {
       throw new Error("No authorization callback attempt is active");
@@ -140,13 +170,34 @@ export class CallbackLifecycle {
       throw new Error("Authorization callback attempt timed out");
     }
 
+    // Admission before consumption: the callback must come from the
+    // exact intended extension page and carry exactly one state
+    // matching this attempt. Anything else is rejected without side
+    // effects, so a wrong-origin, wrong-state or ambiguous callback
+    // cannot consume or clear a legitimate attempt, even when it is
+    // also malformed in some other way.
+    const callback = new URL(callbackUrl);
+    const expected = active.callbackUrl;
+    if (
+      callback.protocol !== expected.protocol ||
+      callback.hostname !== expected.hostname ||
+      callback.port ||
+      callback.pathname !== expected.pathname ||
+      callback.username ||
+      callback.password ||
+      callback.hash
+    ) {
+      throw new Error("OAuth callback did not come from the expected extension page");
+    }
+    const states = callback.searchParams.getAll("state");
+    if (states.length !== 1 || states[0] !== active.transaction.state) {
+      throw new Error("OAuth state mismatch");
+    }
+
     let parsed: ParsedAuthorizationCallback;
     try {
       parsed = parseAuthorizationCallback(callbackUrl, active.transaction);
     } catch (error) {
-      if (error instanceof Error && error.message === "OAuth state mismatch") {
-        throw error;
-      }
       // Matching-state error (including cancellation) or malformed
       // callback for this attempt: consume it and drop the rule.
       await this.#finish();
@@ -159,6 +210,10 @@ export class CallbackLifecycle {
 
   /** Cancel the active attempt, if any, and remove the intercept. */
   async cancel(): Promise<void> {
+    if (this.#starting !== null) {
+      // Serialize behind the install, then remove whatever it set up.
+      await this.#starting.catch(() => undefined);
+    }
     await this.#finish();
   }
 
@@ -170,6 +225,13 @@ export class CallbackLifecycle {
    * the intercept was kept.
    */
   async reconcile(liveTransactionState: string | null): Promise<boolean> {
+    if (this.#starting !== null) {
+      await this.#starting.catch(() => undefined);
+    }
+    if (this.#finishing !== null) {
+      await this.#finishing.catch(() => undefined);
+      if (this.#active === null && !this.#orphanRule) return false;
+    }
     if (
       this.#active !== null &&
       liveTransactionState !== null &&
@@ -192,18 +254,36 @@ export class CallbackLifecycle {
     this.#onTimeout?.();
   }
 
+  async #awaitTransitions(): Promise<void> {
+    if (this.#starting !== null) {
+      await this.#starting.catch(() => undefined);
+    }
+    if (this.#finishing !== null) {
+      await this.#finishing.catch(() => undefined);
+    }
+  }
+
   async #finish(): Promise<void> {
-    if (this.#timer !== null) {
-      this.#timers.clearTimeout(this.#timer);
-      this.#timer = null;
-    }
-    this.#active = null;
+    if (this.#finishing !== null) return this.#finishing;
+    const finish = (async () => {
+      if (this.#timer !== null) {
+        this.#timers.clearTimeout(this.#timer);
+        this.#timer = null;
+      }
+      this.#active = null;
+      try {
+        await removeLoopbackIntercept(this.#dnr);
+      } catch (error) {
+        this.#orphanRule = true;
+        throw error;
+      }
+      this.#orphanRule = false;
+    })();
+    this.#finishing = finish;
     try {
-      await removeLoopbackIntercept(this.#dnr);
-    } catch (error) {
-      this.#orphanRule = true;
-      throw error;
+      await finish;
+    } finally {
+      if (this.#finishing === finish) this.#finishing = null;
     }
-    this.#orphanRule = false;
   }
 }
