@@ -35,9 +35,12 @@ import {
  *    stream one response to completion.
  *
  * This module stores nothing, returns no token material, and adds no
- * endpoint, permission or persistence of its own. It is not wired into
- * the extension entrypoints yet; the caller owns browser navigation,
- * transaction storage and any credential-storage decision.
+ * endpoint, permission or persistence of its own. The privileged
+ * extension background runtime is wired to it behind the runtime
+ * protocol, with a null production session provider, so live sign-in
+ * and inference stay unreachable. The caller still owns browser
+ * navigation, transaction storage and any credential-storage
+ * decision.
  */
 export interface OrchestratorDependencies {
   /** Injected transport. Defaults to the platform fetch. */
