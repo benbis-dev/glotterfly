@@ -1,4 +1,4 @@
-import { parseRuntimeMessage } from "@glotterfly/protocol";
+import { parseRuntimeMessage, targetLanguageSchema } from "@glotterfly/protocol";
 import {
   signInAndRespond,
   type OrchestratorDependencies,
@@ -87,7 +87,11 @@ export function createOrchestratorRunner(
   getSession: () => Promise<SessionInput | null>,
   dependencies: OrchestratorDependencies = {},
 ): RunInference {
-  return async ({ text, targetLanguage }) => {
+  return async ({ text, targetLanguage: rawTargetLanguage }) => {
+    // Re-validate at the side-effect boundary: this value becomes part of
+    // the model instructions, so only a canonical language tag may pass,
+    // even if a caller bypassed runtime message parsing.
+    const targetLanguage = targetLanguageSchema.parse(rawTargetLanguage);
     const session = await getSession();
     if (!session) throw new AuthRequiredError();
     const result = await signInAndRespond(
