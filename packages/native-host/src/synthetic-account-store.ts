@@ -53,9 +53,24 @@ import { boundedAwait } from "./oauth.ts";
 // system primitive that releases on process death (for example a
 // Windows named mutex with abandoned-mutex handling) before any real
 // credential exists. That primitive is deliberately not faked here.
+//
+// Durability fence: a rename being visible is not a durable commit.
+// Every write first creates a fence file and fsyncs the directory,
+// then renames, then fsyncs the directory again, and only then
+// removes the fence. While the fence exists, status reports
+// uncertain and no authority from the store may refresh, in this
+// process or any other. So a directory fsync failure after the
+// rename, which reports the write outcome as unknown, can never
+// leave a reopened store exposing the renamed generation as usable
+// authority: the fence was durable before the rename and stays
+// until a later write commits durably. A crash mid-write likewise
+// leaves the fence and fails closed. Recovery is a fresh sign-in
+// or a sign-out, each of which clears the fence only after its own
+// durable commit; deleting the disposable directory also resets.
 
 export const SYNTHETIC_STORE_FILENAME = "synthetic-account-store.json";
 const LOCK_FILENAME = "synthetic-account-store.lock";
+const FENCE_FILENAME = "synthetic-account-store.uncertain";
 const TEMP_PREFIX = ".synthetic-account-store.json.tmp-";
 const STORE_KIND = "glotterfly-synthetic-account-store";
 const MAX_STORE_BYTES = 65_536;
@@ -456,6 +471,10 @@ export class SyntheticAccountStore {
     return join(this.directory, LOCK_FILENAME);
   }
 
+  private get fencePath(): string {
+    return join(this.directory, FENCE_FILENAME);
+  }
+
   /**
    * Read-only snapshot. The atomic rename write path means a reader
    * always sees either the whole previous file or the whole next
@@ -466,8 +485,10 @@ export class SyntheticAccountStore {
    */
   status(): SyntheticAccountSnapshot {
     let state: StoreState | null;
+    let fenced: boolean;
     try {
       state = this.readState();
+      fenced = this.isFenced();
     } catch {
       return {
         state: "unavailable",
@@ -477,6 +498,28 @@ export class SyntheticAccountStore {
         revision: 0,
         hostBound: false,
         hostId: null,
+        authority: null,
+      };
+    }
+    if (fenced) {
+      // A write renamed, or may have renamed, without its directory
+      // fsync settling, or a writer died mid-write. The visible
+      // file, including any next-generation active record in it, is
+      // not a durable commit and exposes no authority. Only a fresh
+      // sign-in or a sign-out that commits durably clears this.
+      const activeAccount = state?.activeAccount ?? null;
+      const active =
+        activeAccount === null
+          ? undefined
+          : state?.accounts.find((record) => sameIdentity(record, activeAccount));
+      return {
+        state: "uncertain_requires_relogin",
+        signedIn: false,
+        requiresRelogin: true,
+        generation: state?.pendingOperation?.baseGeneration ?? active?.generation ?? 0,
+        revision: state?.revision ?? 0,
+        hostBound: state !== null,
+        hostId: state?.hostId ?? null,
         authority: null,
       };
     }
@@ -662,6 +705,13 @@ export class SyntheticAccountStore {
   ): Promise<SyntheticRefreshResult> {
     return this.withLock(options.signal, async () => {
       const state = this.readState();
+      if (this.isFenced()) {
+        // A previous write's durability never settled. No authority
+        // from this store, including a visible next generation the
+        // unknown write renamed into place, may refresh. The
+        // simulation must not run; fresh sign-in is the way back.
+        throw new SyntheticAccountStoreError("requires_relogin");
+      }
       if (state === null) throw new SyntheticAccountStoreError("not_signed_in");
       this.assertBinding(state);
       if (state.pendingOperation !== null) {
@@ -864,6 +914,10 @@ export class SyntheticAccountStore {
       this.writeState(state);
       active.generation += 1;
       active.state = "signed_out";
+      // A global local logout clears every uncertain record too, in
+      // the same final write, so it never reports cleared while
+      // another account still reads uncertain afterwards.
+      this.clearUncertain(state);
       state.activeAccount = null;
       state.pendingOperation = null;
       state.revision += 1;
@@ -984,13 +1038,22 @@ export class SyntheticAccountStore {
   /**
    * Atomic durable update at the real storage boundary: write a
    * fresh temporary file in the same directory with exclusive
-   * create, fsync it, rename over the store file, then fsync the
-   * directory. A crash before the rename leaves the previous file
+   * create and fsync it, create the durability fence and fsync the
+   * directory so the fence is durable first, rename over the store
+   * file, fsync the directory again, and only then remove the
+   * fence. A crash before the fence leaves the previous file
    * intact and an orphan temporary file that readers ignore and the
-   * next writer cleans up under the lock. Directory fsync is not
+   * next writer cleans up under the lock. A failure at or after the
+   * fence leaves the fence in place and reports the outcome as
+   * unknown, so a visible rename whose durability never settled
+   * reads as uncertain to every reader instead of exposing the
+   * renamed generation. A recovery sign-in or sign-out write finds
+   * the fence already present and removes it only after its own
+   * rename and directory fsync succeed. Directory fsync is not
    * available on Windows through Node; there the rename still
-   * replaces atomically but power-loss durability is unclaimed,
-   * which is part of the documented platform limitation.
+   * replaces atomically and the fence still fences concurrent
+   * readers and a mid-write crash, but power-loss durability is
+   * unclaimed, which is part of the documented platform limitation.
    */
   private writeState(state: StoreState): void {
     this.cleanupTempFiles();
@@ -1018,25 +1081,81 @@ export class SyntheticAccountStore {
     } catch {
       throw new SyntheticAccountStoreError("store_write_failed");
     }
+    this.createFence();
     try {
       renameSync(tempPath, this.storePath);
     } catch {
+      // The fence is already durable and stays: whether the rename
+      // landed is not something this failure lets us claim either
+      // way, and readers must not act on the visible file.
+      throw new SyntheticAccountStoreError("store_write_unknown");
+    }
+    this.fsyncDirectory();
+    this.removeFence();
+  }
+
+  private isFenced(): boolean {
+    try {
+      lstatSync(this.fencePath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw new SyntheticAccountStoreError("store_unavailable");
+    }
+  }
+
+  /**
+   * Create the durability fence before the rename and make it
+   * durable before the rename can be. An already present fence is
+   * a previous unknown write awaiting recovery; this write is the
+   * recovery, so it proceeds and removes the fence only after its
+   * own durable commit.
+   */
+  private createFence(): void {
+    let fd: number;
+    try {
+      fd = openSync(this.fencePath, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
       throw new SyntheticAccountStoreError("store_write_failed");
     }
-    if (process.platform !== "win32") {
-      let dirFd: number;
-      try {
-        dirFd = openSync(this.directory, "r");
-      } catch {
-        throw new SyntheticAccountStoreError("store_write_unknown");
-      }
-      try {
-        fsyncSync(dirFd);
-      } catch {
-        throw new SyntheticAccountStoreError("store_write_unknown");
-      } finally {
-        closeSync(dirFd);
-      }
+    try {
+      writeFileSync(fd, "uncertain\n", "utf8");
+      fsyncSync(fd);
+    } catch {
+      closeSync(fd);
+      throw new SyntheticAccountStoreError("store_write_failed");
+    }
+    closeSync(fd);
+    this.fsyncDirectory();
+  }
+
+  private removeFence(): void {
+    try {
+      unlinkSync(this.fencePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      // The commit is durable but the fence could not be cleared,
+      // so the store still reads uncertain. Report unknown rather
+      // than success; recovery clears it on a later write.
+      throw new SyntheticAccountStoreError("store_write_unknown");
+    }
+  }
+
+  private fsyncDirectory(): void {
+    if (process.platform === "win32") return;
+    let dirFd: number;
+    try {
+      dirFd = openSync(this.directory, "r");
+    } catch {
+      throw new SyntheticAccountStoreError("store_write_unknown");
+    }
+    try {
+      fsyncSync(dirFd);
+    } catch {
+      throw new SyntheticAccountStoreError("store_write_unknown");
+    } finally {
+      closeSync(dirFd);
     }
   }
 

@@ -1,5 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -82,6 +90,91 @@ function deferred<T>(): {
     resolve = res;
   });
   return { promise, resolve };
+}
+
+/**
+ * Real child-process witness for a post-rename durability failure.
+ * The child signs in, then intercepts the actual directory fsync
+ * calls of the refresh commit: the fence directory fsync before the
+ * rename succeeds, the directory fsync after the rename throws
+ * EIO. No store source is modified. The refresh must report
+ * outcome_unknown with the renamed generation visible in the file.
+ */
+async function runPostRenameDurabilityChild(
+  directory: string,
+): Promise<{ outcome: string; generation: number; directoryFsyncs: number }> {
+  const fixture = join(directory, "child-durability-worker.ts");
+  writeFileSync(
+    fixture,
+    [
+      'import fs from "node:fs";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      'import { join } from "node:path";',
+      `import { SyntheticAccountStore } from ${JSON.stringify(STORE_MODULE_URL)};`,
+      "const [directory, clientId, subject] = process.argv.slice(2);",
+      "const store = new SyntheticAccountStore({ directory, expectedClientId: clientId });",
+      "const signedIn = await store.signIn({ clientId, subject });",
+      "let armed = false;",
+      "let directoryFsyncs = 0;",
+      "const original = fs.fsyncSync;",
+      "fs.fsyncSync = (fd) => {",
+      "  if (armed && fs.fstatSync(fd).isDirectory()) {",
+      "    directoryFsyncs += 1;",
+      "    if (directoryFsyncs === 2) {",
+      "      armed = false;",
+      '      const error = new Error("synthetic EIO");',
+      '      error.code = "EIO";',
+      "      throw error;",
+      "    }",
+      "  }",
+      "  return original(fd);",
+      "};",
+      "syncBuiltinESMExports();",
+      "const result = await store.refresh(signedIn.authority, async () => {",
+      "  armed = true;",
+      '  return "ok";',
+      "});",
+      "fs.fsyncSync = original;",
+      "syncBuiltinESMExports();",
+      "fs.writeFileSync(",
+      '  join(directory, "child-result.json"),',
+      "  JSON.stringify({",
+      "    outcome: result.outcome,",
+      "    generation: result.generation,",
+      "    directoryFsyncs,",
+      "  }),",
+      '  "utf8",',
+      ");",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const child = spawn(process.execPath, [fixture, directory, CLIENT, SUBJECT_A], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.push(child);
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const code = await Promise.race([
+    new Promise<number | null>((resolve) => {
+      child.on("exit", (exitCode) => {
+        resolve(exitCode);
+      });
+    }),
+    new Promise<null>((resolve) => {
+      setTimeout(() => {
+        resolve(null);
+      }, 10_000);
+    }),
+  ]);
+  expect(code, stderr).toBe(0);
+  return JSON.parse(readFileSync(join(directory, "child-result.json"), "utf8")) as {
+    outcome: string;
+    generation: number;
+    directoryFsyncs: number;
+  };
 }
 
 afterEach(() => {
@@ -536,6 +629,118 @@ describe("synthetic account store", () => {
     const recovered = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
     expect(recovered.generation).toBeGreaterThan(1);
     expect(store.status().state).toBe("signed_in");
+  });
+
+  it("clears another account's uncertain record on active-account sign-out", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    const first = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const unknown = await store.refresh(first.authority, () => Promise.resolve("unknown"));
+    expect(unknown).toMatchObject({ outcome: "outcome_unknown", requiresRelogin: true });
+    expect(store.status().state).toBe("uncertain_requires_relogin");
+
+    // Signing in as B and then signing out globally must clear A's
+    // uncertain record in the same commit, not report cleared and
+    // still read uncertain afterwards.
+    await store.signIn({ clientId: CLIENT, subject: SUBJECT_B });
+    expect(await store.signOut()).toEqual({ outcome: "cleared", generation: 2 });
+    expect(store.status()).toMatchObject({
+      state: "signed_out",
+      signedIn: false,
+      requiresRelogin: false,
+      authority: null,
+    });
+    expect(storeFile(dir)["accounts"]).toEqual([
+      { clientId: CLIENT, subject: SUBJECT_A, generation: 3, state: "signed_out", refreshCount: 0 },
+      { clientId: CLIENT, subject: SUBJECT_B, generation: 2, state: "signed_out", refreshCount: 0 },
+    ]);
+
+    // Positive control: a fresh sign-in afterwards works normally.
+    const recovered = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(recovered.generation).toBe(4);
+    expect(store.status()).toMatchObject({ state: "signed_in", signedIn: true, generation: 4 });
+    await expect(
+      store.refresh(recovered.authority, () => Promise.resolve("ok")),
+    ).resolves.toMatchObject({ outcome: "refreshed", generation: 5 });
+  });
+
+  it("keeps a post-rename durability failure fenced across reopen until recovery", async () => {
+    // Directory fsync is unavailable on Windows through Node, the
+    // documented platform limitation; this witness needs the real
+    // post-rename directory fsync to fail.
+    if (process.platform === "win32") return;
+
+    // Recovery by fresh sign-in, the requiresRelogin path.
+    const dir = tempDir();
+    const childResult = await runPostRenameDurabilityChild(dir);
+    expect(childResult).toEqual({ outcome: "outcome_unknown", generation: 1, directoryFsyncs: 2 });
+    // The rename is visible in the file: generation 2 active, no
+    // pending operation. Visible is not durable, so a reopened
+    // store must not expose that generation as usable authority.
+    expect(storeFile(dir)["pendingOperation"]).toBeNull();
+    expect(storeFile(dir)["accounts"]).toEqual([
+      { clientId: CLIENT, subject: SUBJECT_A, generation: 2, state: "active", refreshCount: 1 },
+    ]);
+    expect(readdirSync(dir)).toContain("synthetic-account-store.uncertain");
+    const reopened = makeStore(dir);
+    const fenced = reopened.status();
+    expect(fenced).toMatchObject({
+      state: "uncertain_requires_relogin",
+      signedIn: false,
+      requiresRelogin: true,
+      generation: 2,
+      authority: null,
+    });
+    let simulations = 0;
+    const simulate: SyntheticRefreshSimulation = () => {
+      simulations += 1;
+      return Promise.resolve("ok");
+    };
+    for (const generation of [2, 1]) {
+      await expect(
+        reopened.refresh(
+          {
+            clientId: CLIENT,
+            subject: SUBJECT_A,
+            generation,
+            hostId: fenced.hostId ?? "",
+          },
+          simulate,
+        ),
+      ).rejects.toMatchObject({ code: "requires_relogin" });
+    }
+    expect(simulations).toBe(0);
+
+    const recovered = await reopened.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(recovered.generation).toBe(3);
+    expect(readdirSync(dir)).not.toContain("synthetic-account-store.uncertain");
+    expect(reopened.status()).toMatchObject({ state: "signed_in", signedIn: true, generation: 3 });
+    await expect(reopened.refresh(recovered.authority, simulate)).resolves.toMatchObject({
+      outcome: "refreshed",
+      generation: 4,
+    });
+    expect(simulations).toBe(1);
+    expect(await reopened.signOut()).toEqual({ outcome: "cleared", generation: 5 });
+    expect(reopened.status().state).toBe("signed_out");
+
+    // Recovery by sign-out clears the fence the same way.
+    const signOutDir = tempDir();
+    await runPostRenameDurabilityChild(signOutDir);
+    const fencedStore = makeStore(signOutDir);
+    expect(fencedStore.status()).toMatchObject({
+      state: "uncertain_requires_relogin",
+      authority: null,
+    });
+    expect(await fencedStore.signOut()).toEqual({ outcome: "cleared", generation: 3 });
+    expect(readdirSync(signOutDir)).not.toContain("synthetic-account-store.uncertain");
+    expect(fencedStore.status()).toMatchObject({
+      state: "signed_out",
+      requiresRelogin: false,
+      authority: null,
+    });
+    const signedInAgain = await fencedStore.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(signedInAgain.generation).toBe(4);
+    expect(fencedStore.status().state).toBe("signed_in");
   });
 
   it("serialises writers with a bounded lock and bounded cancellation while waiting", async () => {
