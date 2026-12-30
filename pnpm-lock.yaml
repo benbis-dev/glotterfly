@@ -253,6 +253,12 @@ importers:
         specifier: 5.8.3
         version: 5.8.3
 
+  packages/native-host:
+    devDependencies:
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
   packages/openai-transport:
     dependencies:
       zod:

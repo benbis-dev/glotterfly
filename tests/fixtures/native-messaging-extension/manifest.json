@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Glotterfly native messaging fixture (disposable)",
+  "version": "0.0.1",
+  "description": "Throwaway fixture for the native host prototype. Not the product extension.",
+  "permissions": ["nativeMessaging"],
+  "background": {
+    "service_worker": "background.mjs",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

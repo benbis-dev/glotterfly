@@ -2,7 +2,13 @@
 
 ## Status
 
-Design only. This document adds no native host, no extension permission, no
+Update, 30 December 2026: Tai approved building the option B token
+broker prototype. The decision record, slice 1 scope and acceptance
+list live in `docs/native-token-broker-decision.md`, which supersedes
+the planning invariants below where they conflict. The rest of this
+document is kept as the original feasibility design.
+
+Design only at the time of writing. This document adds no native host, no extension permission, no
 installer, and no credential handling. It records the fallback named in
 `docs/siwc-spike.md` so the decision can be reviewed before any code exists.
 
