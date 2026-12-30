@@ -598,7 +598,7 @@ type BoundedOutcome<T> =
  * so a late rejection is never unhandled), and an already-aborted
  * attempt never starts the dependency at all.
  */
-function boundedAwait<T>(
+export function boundedAwait<T>(
   signal: AbortSignal,
   timeoutMs: number,
   start: () => Promise<T>,

@@ -1,0 +1,560 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  SYNTHETIC_STORE_FILENAME,
+  SyntheticAccountStore,
+  SyntheticAccountStoreError,
+  type SyntheticRefreshSimulation,
+} from "../../packages/native-host/src/synthetic-account-store";
+
+// Core synthetic account store witness suite, split part 1 of 2.
+// Everything here is synthetic and disposable: fixture identities, a
+// temporary directory per test, simulated refresh steps and no
+// provider, credential, token or real account. The store is not
+// wired into any entrypoint, host session or IPC surface yet; that
+// integration is the dependent second part. The multiprocess test
+// spawns a real child Node process that imports the store module
+// directly, with no host or IPC involved, to prove the process lock
+// boundary before any integration exists.
+
+const CLIENT = "synthetic-client";
+const SUBJECT_A = "synthetic-subject-a";
+const SUBJECT_B = "synthetic-subject-b";
+const EMAIL = "same-person@example.invalid";
+const STORE_MODULE_URL = new URL(
+  "../../packages/native-host/src/synthetic-account-store.ts",
+  import.meta.url,
+).href;
+
+const tempDirs: string[] = [];
+const children: ChildProcess[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "glotterfly-synthetic-account-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeStore(
+  directory: string,
+  options: {
+    expectedClientId?: string;
+    lockTimeoutMs?: number;
+    operationTimeoutMs?: number;
+    faultInjection?: { afterTempFsync?: () => void };
+  } = {},
+): SyntheticAccountStore {
+  return new SyntheticAccountStore({
+    directory,
+    expectedClientId: options.expectedClientId ?? CLIENT,
+    ...(options.lockTimeoutMs === undefined ? {} : { lockTimeoutMs: options.lockTimeoutMs }),
+    ...(options.operationTimeoutMs === undefined
+      ? {}
+      : { operationTimeoutMs: options.operationTimeoutMs }),
+    ...(options.faultInjection === undefined ? {} : { faultInjection: options.faultInjection }),
+  });
+}
+
+function storeFile(directory: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(directory, SYNTHETIC_STORE_FILENAME), "utf8")) as Record<
+    string,
+    unknown
+  >;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for condition.");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+afterEach(() => {
+  for (const child of children.splice(0)) {
+    if (child.exitCode === null) child.kill("SIGKILL");
+  }
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("synthetic account store", () => {
+  it("keeps separate account records, stable host identity and client binding across sign-out", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    expect(store.status()).toMatchObject({ state: "signed_out", hostBound: false, revision: 0 });
+
+    const first = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const hostId = storeFile(dir)["hostId"];
+    expect(hostId).toMatch(/^synthetic-host-/);
+    expect(first.generation).toBe(1);
+
+    // Switching accounts signs the previous one out locally with a
+    // generation bump; records stay separate and unmixed.
+    const second = await store.signIn({ clientId: CLIENT, subject: SUBJECT_B });
+    expect(second.generation).toBe(1);
+    let file = storeFile(dir);
+    expect(file["accounts"]).toEqual([
+      {
+        clientId: CLIENT,
+        subject: SUBJECT_A,
+        generation: 2,
+        state: "signed_out",
+        refreshCount: 0,
+      },
+      { clientId: CLIENT, subject: SUBJECT_B, generation: 1, state: "active", refreshCount: 0 },
+    ]);
+    expect(file["clientBinding"]).toBe(CLIENT);
+    expect(JSON.stringify(file)).not.toContain(EMAIL);
+    expect(JSON.stringify(file)).not.toMatch(/token|secret|session-/i);
+
+    // A restarted store instance recovers the same session, host
+    // identity and binding.
+    const restarted = makeStore(dir);
+    expect(restarted.status()).toMatchObject({
+      state: "signed_in",
+      signedIn: true,
+      generation: 1,
+      hostBound: true,
+    });
+    expect(restarted.status().authority).toEqual(second.authority);
+
+    const out = await restarted.signOut();
+    expect(out).toEqual({ outcome: "cleared", generation: 2 });
+    file = storeFile(dir);
+    expect(file["hostId"]).toBe(hostId);
+    expect(file["clientBinding"]).toBe(CLIENT);
+    expect(file["activeAccount"]).toBeNull();
+    expect(await restarted.signOut()).toEqual({ outcome: "already_signed_out", generation: 0 });
+
+    // Fresh sign-in reuses the same record with a new generation;
+    // the signed-out generation is never reopened.
+    const again = await restarted.signIn({ clientId: CLIENT, subject: SUBJECT_B });
+    expect(again.generation).toBe(3);
+    expect(storeFile(dir)["accounts"]).toHaveLength(2);
+    expect(storeFile(dir)["hostId"]).toBe(hostId);
+  });
+
+  it("does not create the disposable directory on a status read", async () => {
+    const nested = join(tempDir(), "nested-store");
+    const store = makeStore(nested);
+    expect(store.status()).toMatchObject({ state: "signed_out", hostBound: false });
+    expect(existsSync(nested)).toBe(false);
+    await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(existsSync(join(nested, SYNTHETIC_STORE_FILENAME))).toBe(true);
+  });
+
+  it("refuses a different client even with the same subject, leaving records untouched", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const before = readFileSync(join(dir, SYNTHETIC_STORE_FILENAME), "utf8");
+
+    await expect(
+      store.signIn({ clientId: "other-client", subject: SUBJECT_A }),
+    ).rejects.toMatchObject({ code: "client_binding_mismatch" });
+    const otherClientStore = makeStore(dir, { expectedClientId: "other-client" });
+    expect(otherClientStore.status().state).toBe("unavailable");
+    await expect(
+      otherClientStore.signIn({ clientId: "other-client", subject: SUBJECT_B }),
+    ).rejects.toMatchObject({ code: "client_binding_mismatch" });
+    await expect(otherClientStore.signOut()).rejects.toMatchObject({
+      code: "client_binding_mismatch",
+    });
+    expect(readFileSync(join(dir, SYNTHETIC_STORE_FILENAME), "utf8")).toBe(before);
+    expect(store.status()).toMatchObject({ state: "signed_in", generation: 1 });
+  });
+
+  it("rejects stale authority and stale sign-in commits after logout and account switch", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    const first = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const revisionAtAttemptStart = store.status().revision;
+    await store.signOut();
+
+    let simulations = 0;
+    const simulate: SyntheticRefreshSimulation = () => {
+      simulations += 1;
+      return Promise.resolve("ok");
+    };
+    await expect(store.refresh(first.authority, simulate)).rejects.toMatchObject({
+      code: "not_signed_in",
+    });
+    await expect(
+      store.signIn(
+        { clientId: CLIENT, subject: SUBJECT_A },
+        { expectedRevision: revisionAtAttemptStart },
+      ),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(simulations).toBe(0);
+    expect(store.status().state).toBe("signed_out");
+
+    // Account switch also kills the previous authority.
+    const a = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    await store.signIn({ clientId: CLIENT, subject: SUBJECT_B });
+    await expect(store.refresh(a.authority, simulate)).rejects.toMatchObject({
+      code: "not_signed_in",
+    });
+    expect(simulations).toBe(0);
+  });
+
+  it("refreshes once per generation and settles revoked, unknown and cancelled truthfully", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir, { operationTimeoutMs: 200 });
+    const signedIn = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+
+    const refreshed = await store.refresh(signedIn.authority, () => Promise.resolve("ok"));
+    expect(refreshed).toMatchObject({ outcome: "refreshed", generation: 2 });
+    if (refreshed.outcome !== "refreshed") throw new Error("expected refreshed");
+    // The old generation cannot refresh again.
+    let simulations = 0;
+    await expect(
+      store.refresh(signedIn.authority, () => {
+        simulations += 1;
+        return Promise.resolve("ok");
+      }),
+    ).rejects.toMatchObject({ code: "stale_generation" });
+    expect(simulations).toBe(0);
+
+    const revoked = await store.refresh(refreshed.authority, () => Promise.resolve("revoked"));
+    expect(revoked).toEqual({ outcome: "revoked", generation: 3 });
+    expect(store.status()).toMatchObject({ state: "signed_out", signedIn: false });
+    await expect(
+      store.refresh(refreshed.authority, () => Promise.resolve("ok")),
+    ).rejects.toMatchObject({ code: "not_signed_in" });
+
+    // Fresh sign-in after revocation creates a new generation.
+    const again = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(again.generation).toBe(4);
+    const unknown = await store.refresh(again.authority, () => Promise.resolve("unknown"));
+    expect(unknown).toEqual({ outcome: "outcome_unknown", generation: 4, requiresRelogin: true });
+    expect(store.status()).toMatchObject({
+      state: "uncertain_requires_relogin",
+      signedIn: false,
+      requiresRelogin: true,
+      authority: null,
+    });
+    // Logout clears uncertain state truthfully, then sign-in works.
+    expect(await store.signOut()).toMatchObject({ outcome: "cleared_uncertain" });
+    const recovered = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+
+    // Cancel during the simulated step settles uncertain, and a
+    // hung simulation is bounded by the operation deadline.
+    const controller = new AbortController();
+    const pending = store.refresh(
+      recovered.authority,
+      (signal) =>
+        new Promise<"ok">((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        }),
+      { signal: controller.signal },
+    );
+    await waitFor(() => storeFile(dir)["pendingOperation"] !== null);
+    controller.abort();
+    await expect(pending).resolves.toMatchObject({ outcome: "cancelled", requiresRelogin: true });
+    expect(store.status().state).toBe("uncertain_requires_relogin");
+
+    const relogin = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const started = Date.now();
+    const hung = await store.refresh(relogin.authority, () => new Promise<"ok">(() => undefined));
+    expect(hung).toMatchObject({ outcome: "outcome_unknown", requiresRelogin: true });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(store.status().state).toBe("uncertain_requires_relogin");
+  });
+
+  it("fails closed on malformed, partial and symlinked state without overwriting it", async () => {
+    const variants: { name: string; mutate: (file: Record<string, unknown>) => string }[] = [
+      { name: "truncated", mutate: () => '{"version":1,"kind":' },
+      { name: "unknown field", mutate: (file) => JSON.stringify({ ...file, extra: true }) },
+      {
+        name: "duplicate account",
+        mutate: (file) =>
+          JSON.stringify({
+            ...file,
+            accounts: [...(file["accounts"] as unknown[]), ...(file["accounts"] as unknown[])],
+          }),
+      },
+      {
+        name: "active account missing",
+        mutate: (file) =>
+          JSON.stringify({ ...file, activeAccount: { clientId: CLIENT, subject: "ghost" } }),
+      },
+      {
+        name: "pending without active",
+        mutate: (file) =>
+          JSON.stringify({
+            ...file,
+            activeAccount: null,
+            accounts: (file["accounts"] as Record<string, unknown>[]).map((account) => ({
+              ...account,
+              state: "signed_out",
+            })),
+            pendingOperation: {
+              kind: "refresh",
+              clientId: CLIENT,
+              subject: SUBJECT_A,
+              baseGeneration: 1,
+              operationId: "abcdefghijklmnop",
+            },
+          }),
+      },
+      { name: "oversize", mutate: (file) => `${JSON.stringify(file)}${" ".repeat(70_000)}` },
+    ];
+    for (const variant of variants) {
+      const dir = tempDir();
+      const store = makeStore(dir);
+      await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+      const path = join(dir, SYNTHETIC_STORE_FILENAME);
+      writeFileSync(path, variant.mutate(storeFile(dir)), "utf8");
+      const corrupted = readFileSync(path, "utf8");
+      const reopened = makeStore(dir);
+      expect(reopened.status(), variant.name).toMatchObject({
+        state: "unavailable",
+        signedIn: false,
+        authority: null,
+      });
+      await expect(
+        reopened.signIn({ clientId: CLIENT, subject: SUBJECT_B }),
+        variant.name,
+      ).rejects.toBeInstanceOf(SyntheticAccountStoreError);
+      await expect(reopened.signOut(), variant.name).rejects.toBeInstanceOf(
+        SyntheticAccountStoreError,
+      );
+      expect(readFileSync(path, "utf8"), variant.name).toBe(corrupted);
+    }
+
+    if (process.platform !== "win32") {
+      const dir = tempDir();
+      const store = makeStore(dir);
+      await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+      const path = join(dir, SYNTHETIC_STORE_FILENAME);
+      const target = join(dir, "target.json");
+      writeFileSync(target, readFileSync(path, "utf8"), "utf8");
+      rmSync(path);
+      symlinkSync(target, path);
+      const reopened = makeStore(dir);
+      expect(reopened.status().state).toBe("unavailable");
+      await expect(reopened.signIn({ clientId: CLIENT, subject: SUBJECT_B })).rejects.toMatchObject(
+        { code: "store_malformed" },
+      );
+    }
+  });
+
+  it("ignores partial temporary files and survives a crash before the atomic rename", async () => {
+    const dir = tempDir();
+    let failNextWrite = false;
+    let writesUntilFailure = -1;
+    const store = makeStore(dir, {
+      faultInjection: {
+        afterTempFsync: () => {
+          if (failNextWrite) {
+            failNextWrite = false;
+            throw new Error("simulated crash before rename");
+          }
+          if (writesUntilFailure > 0) {
+            writesUntilFailure -= 1;
+            if (writesUntilFailure === 0) throw new Error("simulated crash before rename");
+          }
+        },
+      },
+    });
+    const signedIn = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    const before = readFileSync(join(dir, SYNTHETIC_STORE_FILENAME), "utf8");
+
+    // A partial temporary file from a crashed writer is ignored by
+    // readers and cleaned by the next writer under the lock.
+    writeFileSync(join(dir, ".synthetic-account-store.json.tmp-partial"), "{", "utf8");
+    expect(store.status()).toMatchObject({ state: "signed_in", generation: 1 });
+
+    // Crash after temp fsync, before rename, during sign-out intent:
+    // the previous file stays intact and readable.
+    failNextWrite = true;
+    await expect(store.signOut()).rejects.toMatchObject({ code: "store_write_failed" });
+    expect(readFileSync(join(dir, SYNTHETIC_STORE_FILENAME), "utf8")).toBe(before);
+    expect(store.status()).toMatchObject({ state: "signed_in", generation: 1 });
+
+    // Crash before the refresh commit rename: intent is durable,
+    // so the outcome is unknown and the generation requires a fresh
+    // sign-in instead of a second refresh.
+    writesUntilFailure = 2;
+    const result = await store.refresh(signedIn.authority, () => Promise.resolve("ok"));
+    expect(result).toMatchObject({ outcome: "outcome_unknown", requiresRelogin: true });
+    expect(storeFile(dir)["pendingOperation"]).toMatchObject({ kind: "refresh" });
+    expect(store.status()).toMatchObject({
+      state: "uncertain_requires_relogin",
+      signedIn: false,
+      generation: 1,
+    });
+    const recovered = await store.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+    expect(recovered.generation).toBeGreaterThan(1);
+    expect(store.status().state).toBe("signed_in");
+  });
+
+  it("serialises writers with a bounded lock and bounded cancellation while waiting", async () => {
+    const dir = tempDir();
+    const owner = makeStore(dir);
+    const waiter = makeStore(dir, { lockTimeoutMs: 150 });
+    const signedIn = await owner.signIn({ clientId: CLIENT, subject: SUBJECT_A });
+
+    const gate = deferred<"ok">();
+    const refresh = owner.refresh(signedIn.authority, () => gate.promise);
+    await waitFor(() => storeFile(dir)["pendingOperation"] !== null);
+
+    // Contention fails closed inside the bound; nothing is stolen.
+    const started = Date.now();
+    await expect(waiter.signOut()).rejects.toMatchObject({ code: "store_lock_contended" });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    await expect(waiter.signIn({ clientId: CLIENT, subject: SUBJECT_B })).rejects.toMatchObject({
+      code: "store_lock_contended",
+    });
+
+    // Cancellation while waiting for the lock is bounded too and
+    // changes nothing.
+    const controller = new AbortController();
+    const waiting = makeStore(dir, { lockTimeoutMs: 5_000 }).signOut({
+      signal: controller.signal,
+    });
+    setTimeout(() => {
+      controller.abort();
+    }, 50);
+    await expect(waiting).rejects.toMatchObject({ code: "cancelled" });
+    expect(storeFile(dir)["pendingOperation"]).toMatchObject({ kind: "refresh" });
+
+    gate.resolve("ok");
+    await expect(refresh).resolves.toMatchObject({ outcome: "refreshed", generation: 2 });
+    expect(await waiter.signOut()).toEqual({ outcome: "cleared", generation: 3 });
+  });
+
+  it("bounds the number of account records", async () => {
+    const dir = tempDir();
+    const store = makeStore(dir);
+    for (let index = 0; index < 8; index += 1) {
+      await store.signIn({ clientId: CLIENT, subject: `synthetic-subject-${String(index)}` });
+    }
+    await expect(
+      store.signIn({ clientId: CLIENT, subject: "synthetic-subject-overflow" }),
+    ).rejects.toMatchObject({ code: "account_limit" });
+    expect(storeFile(dir)["accounts"]).toHaveLength(8);
+  });
+
+  it("proves the lock boundary across two real processes before any host integration", async () => {
+    const dir = tempDir();
+    // The child fixture is written into the disposable directory so
+    // this slice adds no new repo file for a test-only worker. It
+    // imports the store module directly by file URL and runs under
+    // Node type stripping, the same way the repo spawns .ts
+    // entrypoints. No host, framing or IPC is involved.
+    const fixture = join(dir, "child-store-worker.ts");
+    writeFileSync(
+      fixture,
+      [
+        'import { existsSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        `import { SyntheticAccountStore } from ${JSON.stringify(STORE_MODULE_URL)};`,
+        "const [directory, clientId, subject] = process.argv.slice(2);",
+        "const store = new SyntheticAccountStore({",
+        "  directory,",
+        "  expectedClientId: clientId,",
+        "  operationTimeoutMs: 20_000,",
+        "});",
+        "const signedIn = await store.signIn({ clientId, subject });",
+        'const result = await store.refresh(signedIn.authority, async (): Promise<"ok"> => {',
+        '  writeFileSync(join(directory, "child-holding-lock"), "ready", "utf8");',
+        "  const deadline = Date.now() + 15_000;",
+        '  while (!existsSync(join(directory, "release-child"))) {',
+        '    if (Date.now() > deadline) throw new Error("release timed out");',
+        "    await new Promise((resolve) => setTimeout(resolve, 10));",
+        "  }",
+        '  return "ok";',
+        "});",
+        "writeFileSync(",
+        '  join(directory, "child-result.json"),',
+        "  JSON.stringify(",
+        '    result.outcome === "refreshed"',
+        "      ? { outcome: result.outcome, generation: result.generation }",
+        "      : { outcome: result.outcome },",
+        "  ),",
+        '  "utf8",',
+        ");",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const child = spawn(process.execPath, [fixture, dir, CLIENT, SUBJECT_A], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    children.push(child);
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const exited = new Promise<number | null>((resolve) => {
+      child.on("exit", (code) => {
+        resolve(code);
+      });
+    });
+
+    // The child signs in, starts a refresh and holds the process
+    // lock inside its gated simulated step.
+    await waitFor(() => existsSync(join(dir, "child-holding-lock")));
+    expect(storeFile(dir)["pendingOperation"]).toMatchObject({ kind: "refresh" });
+
+    // This process is a second real writer on the same disposable
+    // store: it must fail closed as contended inside its bound and
+    // change nothing. The lock is never stolen.
+    const parent = makeStore(dir, { lockTimeoutMs: 300 });
+    expect(parent.status()).toMatchObject({
+      state: "uncertain_requires_relogin",
+      signedIn: false,
+    });
+    const started = Date.now();
+    await expect(parent.signOut()).rejects.toMatchObject({ code: "store_lock_contended" });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(storeFile(dir)["pendingOperation"]).toMatchObject({ kind: "refresh" });
+
+    // Release the child: it commits exactly one refresh and the
+    // shared state is consistent for this process afterwards.
+    writeFileSync(join(dir, "release-child"), "go", "utf8");
+    const code = await Promise.race([
+      exited,
+      new Promise<null>((resolve) => {
+        setTimeout(() => {
+          resolve(null);
+        }, 10_000);
+      }),
+    ]);
+    expect(code, stderr).toBe(0);
+    expect(JSON.parse(readFileSync(join(dir, "child-result.json"), "utf8")) as unknown).toEqual({
+      outcome: "refreshed",
+      generation: 2,
+    });
+    expect(storeFile(dir)["pendingOperation"]).toBeNull();
+    expect(parent.status()).toMatchObject({
+      state: "signed_in",
+      signedIn: true,
+      generation: 2,
+    });
+    expect(await parent.signOut()).toEqual({ outcome: "cleared", generation: 3 });
+  });
+});
