@@ -5,7 +5,15 @@ Candidate TypeScript and Node host for the native token broker in
 translation, no credentials, no provider calls, no persistence.
 Slice 2 adds a synthetic loopback OAuth flow (`src/oauth.ts`) behind a
 test-only seam; the entrypoint passes no auth configuration, so
-sign-in stays unavailable when the host is run directly.
+sign-in stays unavailable when the host is run directly. Slice 4 adds
+a synthetic account store and cross-process locking prototype
+(`src/synthetic-account-store.ts`) behind the clearly named synthetic
+entrypoint `src/synthetic-main.ts`, which nothing registers or ships
+as the product host; it runs only with host-side test configuration
+pointing at a disposable directory, holds no real credential and
+claims no operating system protection. See
+`docs/native-token-broker-decision.md` for scope and the explicit
+platform limitation.
 
 Run it directly (Node 22.18 or later, type stripping):
 

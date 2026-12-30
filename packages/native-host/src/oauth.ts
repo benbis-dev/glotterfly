@@ -84,8 +84,8 @@ export interface SyntheticIdentityInput {
  * Cryptographic identity gate, injected so the host takes no JOSE
  * dependency in this slice. Implementations must verify signature,
  * issuer, exact audience, expiry and nonce with a reviewed JOSE
- * library and resolve with a bounded subject. The subject is checked
- * and discarded; it never reaches IPC.
+ * library and resolve with a bounded subject. The subject stays
+ * host-side for synthetic account binding; it never reaches IPC.
  */
 export type SyntheticIdentityValidator = (
   input: SyntheticIdentityInput,
@@ -105,7 +105,11 @@ export interface SyntheticAuthConfig {
 }
 
 export type SyntheticAuthOutcome =
-  | { kind: "completed" }
+  // Completed carries the validated subject and exact client host-side
+  // only, so a synthetic account store can bind the account record.
+  // Neither value ever crosses IPC; the host reports only a bounded
+  // signed-in flag and generation.
+  | { kind: "completed"; subject: string; clientId: string }
   | { kind: "cancelled"; code: string }
   | { kind: "failed"; code: string }
   | { kind: "failed_before_start"; code: string }
@@ -577,13 +581,14 @@ export class SyntheticOAuthFlow {
       return { kind: "failed", code: "auth_identity_failed" };
     }
     if (aborted(signal)) return { kind: "cancelled", code: abortCode(signal) };
-    // Bounded fake success only. No token or subject is retained, no
-    // session is persisted and no inference is enabled by this slice.
-    return { kind: "completed" };
+    // Bounded fake success only. No token is retained and no
+    // inference is enabled by this slice. The validated subject is
+    // returned host-side only for synthetic account binding.
+    return { kind: "completed", subject, clientId: provider.clientId };
   }
 }
 
-type BoundedOutcome<T> =
+export type BoundedOutcome<T> =
   | { kind: "value"; value: T }
   | { kind: "error"; error: unknown }
   | { kind: "cancelled" }
@@ -598,7 +603,7 @@ type BoundedOutcome<T> =
  * so a late rejection is never unhandled), and an already-aborted
  * attempt never starts the dependency at all.
  */
-function boundedAwait<T>(
+export function boundedAwait<T>(
   signal: AbortSignal,
   timeoutMs: number,
   start: () => Promise<T>,
