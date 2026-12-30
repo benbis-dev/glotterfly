@@ -87,14 +87,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.kind === "translate") {
     const chunks = [];
+    // The Windows witness passes its own synthetic segments; the host
+    // validates them strictly. Manual popup use keeps the defaults.
+    const segments = Array.isArray(message.segments)
+      ? message.segments
+      : [
+          { id: "a", text: "Synthetic fixture text." },
+          { id: "b", text: "Second synthetic segment." },
+        ];
     send(
       {
         op: "translate",
         targetLanguage: "fi",
-        segments: [
-          { id: "a", text: "Synthetic fixture text." },
-          { id: "b", text: "Second synthetic segment." },
-        ],
+        segments,
       },
       (reply) => {
         if (reply.event === "chunk") chunks.push(...reply.segments);
