@@ -13,7 +13,7 @@ import { Buffer } from "node:buffer";
 import { spawn, spawnSync } from "node:child_process";
 import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "@playwright/test";
 
@@ -116,21 +116,90 @@ function registryState() {
   return parsed;
 }
 
+// The launcher invokes node "%~dp0..\src\main.ts", so
+// Win32_Process.CommandLine records that raw spelling with
+// scripts\.. still in it, not the canonical path Node resolves.
+// Match either spelling, but only as an exact argument: a longer
+// path that merely contains the entry, or a different origin,
+// must not count as this checkout's host. Windows paths compare
+// case-insensitively; the extension origin compares exactly.
+function hostEntryCandidates(root = ROOT) {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  return [
+    win32.join(trimmed, "packages", "native-host", "src", "main.ts"),
+    `${trimmed}\\packages\\native-host\\scripts\\..\\src\\main.ts`,
+  ];
+}
+
+function containsExactArgument(commandLine, argument, caseInsensitive) {
+  const haystack = caseInsensitive ? commandLine.toLowerCase() : commandLine;
+  const needle = caseInsensitive ? argument.toLowerCase() : argument;
+  if (haystack.includes(`"${needle}"`)) return true;
+  let index = haystack.indexOf(needle);
+  while (index !== -1) {
+    const before = index === 0 ? "" : haystack[index - 1];
+    const after = haystack[index + needle.length] ?? "";
+    if ((before === "" || /\s/.test(before)) && (after === "" || /\s/.test(after))) return true;
+    index = haystack.indexOf(needle, index + 1);
+  }
+  return false;
+}
+
+function isExactHostCommandLine(commandLine, extensionId, root = ROOT) {
+  return (
+    hostEntryCandidates(root).some((entry) => containsExactArgument(commandLine, entry, true)) &&
+    containsExactArgument(commandLine, `chrome-extension://${extensionId}/`, false)
+  );
+}
+
+// Offline input control for the matcher above, with the literal
+// command line shape the launcher produces. It runs before the
+// platform gate in main, so it can be exercised without Windows.
+function assertHostCommandLineControls() {
+  const root = String.raw`D:\a\glotterfly\glotterfly`;
+  const extensionId = "abcdefghijklmnopabcdefghijklmnop";
+  const origin = `chrome-extension://${extensionId}/`;
+  const [canonical, raw] = hostEntryCandidates(root);
+  const cases = [
+    [`node "${raw}" ${origin}`, true, "raw launcher spelling"],
+    [`node "${canonical}" "${origin}"`, true, "canonical spelling"],
+    [`node "${raw.toUpperCase()}" ${origin}`, true, "case-insensitive path"],
+    [`node "${raw}.bak" ${origin}`, false, "entry suffix"],
+    [`node "x${canonical}" ${origin}`, false, "entry prefix"],
+    [`node "${canonical}" ${origin}extra`, false, "origin suffix"],
+    [`node "${canonical}" chrome-extension://${"p".repeat(32)}/`, false, "different origin"],
+    [`node "${canonical}" ${origin.toUpperCase()}`, false, "origin case"],
+  ];
+  for (const [commandLine, expected, label] of cases) {
+    assertEqual(
+      isExactHostCommandLine(commandLine, extensionId, root),
+      expected,
+      `host command line control: ${label}`,
+    );
+  }
+  evidence("host-command-line-controls", { cases: cases.length, raw, canonical });
+}
+
 // Exact host processes for this checkout and this fixture origin
-// only. The entry path and origin travel in the environment, not on
-// the collector command line, and the collector is powershell.exe,
-// so it can never match its own node.exe filter. Any query, parse
-// or shape failure throws: an empty list means the query succeeded
+// only. The entry paths and origin travel in the environment, not
+// on the collector command line, and the collector is
+// powershell.exe, so it can never match its own node.exe filter.
+// The collector narrows by substring; the exact-argument filter
+// below discards near misses it returns. Any query, parse or
+// shape failure throws: an empty list means the query succeeded
 // and found no exact host, never that the query failed.
 function hostProcesses(extensionId) {
-  const entry = join(ROOT, "packages", "native-host", "scripts", "..", "src", "main.ts");
+  const [canonicalEntry, rawEntry] = hostEntryCandidates();
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "try {",
     "  $found = @(Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\" " +
       "-ErrorAction Stop | Where-Object {",
     "    $null -ne $_.CommandLine -and " +
-      "$_.CommandLine.Contains($env:GLOTTERFLY_WITNESS_HOST_ENTRY) -and " +
+      "($_.CommandLine.IndexOf($env:GLOTTERFLY_WITNESS_HOST_ENTRY_CANONICAL, " +
+      "[System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or " +
+      "$_.CommandLine.IndexOf($env:GLOTTERFLY_WITNESS_HOST_ENTRY_RAW, " +
+      "[System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and " +
       "$_.CommandLine.Contains($env:GLOTTERFLY_WITNESS_HOST_ORIGIN)",
     "  } | Select-Object ProcessId, Name, CommandLine)",
     "  ConvertTo-Json -InputObject $found -Compress",
@@ -140,7 +209,8 @@ function hostProcesses(extensionId) {
     "}",
   ].join("\n");
   const result = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    GLOTTERFLY_WITNESS_HOST_ENTRY: entry,
+    GLOTTERFLY_WITNESS_HOST_ENTRY_CANONICAL: canonicalEntry,
+    GLOTTERFLY_WITNESS_HOST_ENTRY_RAW: rawEntry,
     GLOTTERFLY_WITNESS_HOST_ORIGIN: `chrome-extension://${extensionId}/`,
   });
   assert(
@@ -162,13 +232,11 @@ function hostProcesses(extensionId) {
         Number.isInteger(proc.ProcessId) &&
         proc.ProcessId > 0 &&
         proc.Name === "node.exe" &&
-        typeof proc.CommandLine === "string" &&
-        proc.CommandLine.includes(entry) &&
-        proc.CommandLine.includes(`chrome-extension://${extensionId}/`),
+        typeof proc.CommandLine === "string",
       `host process query returned unexpected entry: ${JSON.stringify(proc)}`,
     );
   }
-  return parsed;
+  return parsed.filter((proc) => isExactHostCommandLine(proc.CommandLine, extensionId));
 }
 
 function encodeFrame(message) {
@@ -176,6 +244,60 @@ function encodeFrame(message) {
   const header = Buffer.alloc(4);
   header.writeUInt32LE(body.length, 0);
   return Buffer.concat([header, body]);
+}
+
+// Binary length-prefix sentinel: pad synthetic segment text so
+// both the request body and the first response chunk body have
+// low length byte 0x0A, the byte Windows text-mode CRLF
+// translation would corrupt in either direction. The first
+// segment sets the chunk length; the second segment shifts the
+// request length independently of that chunk. Padding lengths
+// are solved from the actual JSON byte lengths, not hard-coded.
+function lfLengthPrefixExchange() {
+  const jsonByteLength = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  const padToLfLowByte = (baseLength) => (0x0a - (baseLength % 256) + 256) % 256;
+  const expectedChunk = (firstText) => ({
+    v: 1,
+    id: "direct-lf-length",
+    event: "chunk",
+    seq: 0,
+    segments: [{ id: "lf-first", text: `[fi] ${firstText}` }],
+  });
+  const request = (firstText, secondText) => ({
+    v: 1,
+    id: "direct-lf-length",
+    op: "translate",
+    targetLanguage: "fi",
+    segments: [
+      { id: "lf-first", text: firstText },
+      { id: "lf-second", text: secondText },
+    ],
+  });
+  const firstText = "x".repeat(1 + padToLfLowByte(jsonByteLength(expectedChunk("x"))));
+  const secondText = "y".repeat(1 + padToLfLowByte(jsonByteLength(request(firstText, "y"))));
+  return {
+    firstText,
+    secondText,
+    expectedChunk: expectedChunk(firstText),
+    requestFrame: encodeFrame(request(firstText, secondText)),
+  };
+}
+
+function assertLfLengthPrefixControls() {
+  const exchange = lfLengthPrefixExchange();
+  assertEqual(exchange.requestFrame[0], 0x0a, "request length header low byte is 0x0A");
+  assertEqual(
+    Buffer.byteLength(JSON.stringify(exchange.expectedChunk), "utf8") % 256,
+    0x0a,
+    "expected chunk length low byte is 0x0A",
+  );
+  evidence("lf-length-prefix-controls", {
+    requestLength: exchange.requestFrame.length - 4,
+    requestHeader: [...exchange.requestFrame.subarray(0, 4)],
+    expectedChunkLength: Buffer.byteLength(JSON.stringify(exchange.expectedChunk), "utf8"),
+    firstSegmentChars: exchange.firstText.length,
+    secondSegmentChars: exchange.secondText.length,
+  });
 }
 
 // Direct transport check: spawn the candidate .cmd launcher exactly
@@ -191,6 +313,7 @@ async function directLauncherCheck(extensionId) {
     stderr += chunk.toString("utf8");
   });
   const frames = [];
+  const rawFrames = [];
   let buffer = Buffer.alloc(0);
   const frameWaiters = [];
   child.stdout.on("data", (chunk) => {
@@ -201,6 +324,7 @@ async function directLauncherCheck(extensionId) {
       if (buffer.length < 4 + length) return;
       const body = buffer.subarray(4, 4 + length);
       assertEqual(body.length, length, "length header matches body byte count");
+      rawFrames.push({ header: [...buffer.subarray(0, 4)], length });
       frames.push(JSON.parse(body.toString("utf8")));
       buffer = buffer.subarray(4 + length);
       for (const wake of frameWaiters.splice(0)) wake();
@@ -247,6 +371,34 @@ async function directLauncherCheck(extensionId) {
     "direct multilingual UTF-8 round trip",
   );
   assertEqual(frames.at(-1).event, "result", "direct translate terminal");
+
+  const lf = lfLengthPrefixExchange();
+  const lfFrameIndex = frames.length;
+  assertEqual(lf.requestFrame[0], 0x0a, "request length header low byte is 0x0A");
+  child.stdin.write(lf.requestFrame);
+  await waitFrames(lfFrameIndex + 3, "direct LF length prefix");
+  const lfChunkFrame = rawFrames[lfFrameIndex];
+  assertEqual(lfChunkFrame.header[0], 0x0a, "response chunk length header low byte is 0x0A");
+  assertEqual(
+    lfChunkFrame.length,
+    Buffer.byteLength(JSON.stringify(lf.expectedChunk), "utf8"),
+    "response chunk length matches expected chunk bytes",
+  );
+  assertEqual(frames[lfFrameIndex], lf.expectedChunk, "LF length prefix chunk survives exactly");
+  assertEqual(
+    frames[lfFrameIndex + 1].segments,
+    [{ id: "lf-second", text: `[fi] ${lf.secondText}` }],
+    "LF length prefix second chunk survives exactly",
+  );
+  assertEqual(frames[lfFrameIndex + 2].event, "result", "LF length prefix terminal");
+  evidence("direct-lf-length-prefix", {
+    requestLength: lf.requestFrame.length - 4,
+    requestHeader: [...lf.requestFrame.subarray(0, 4)],
+    responseChunkLength: lfChunkFrame.length,
+    responseChunkHeader: lfChunkFrame.header,
+    firstSegmentChars: lf.firstText.length,
+    secondSegmentChars: lf.secondText.length,
+  });
   assertEqual(stderr, "", "launcher stderr stays empty");
   child.stdin.end();
   const exitCode = await withTimeout(
@@ -310,6 +462,8 @@ function sendFixture(page, message) {
 }
 
 async function main() {
+  assertHostCommandLineControls();
+  assertLfLengthPrefixControls();
   assert(process.platform === "win32", `witness runs on Windows only, got ${process.platform}`);
   evidence("environment", {
     platform: process.platform,
