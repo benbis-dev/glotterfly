@@ -14,6 +14,14 @@ import {
 // are testable without a browser. Nothing here runs on page load,
 // and a failure at any step renders nothing and resends nothing.
 //
+// Injection returns the exact documentId it landed in, and collect,
+// render and invalidate are all pinned to that document. Pinning to
+// the tab and frame alone would let a navigation between injection
+// and collect deliver the operation to a replacement document with
+// an earlier listener, collecting and rendering a page the user
+// never acted on. A missing documentId fails closed before any
+// message is sent.
+//
 // Cancellation is operation-scoped: stop() aborts only the current
 // operation, which disconnects its native port through the signal,
 // invalidates the collected batch in the page so a late render is
@@ -21,8 +29,9 @@ import {
 // operation id on a new port, never a replay.
 
 export interface SyntheticPipelineDeps {
-  injectPageScript(tabId: number): Promise<void>;
-  collectSegments(tabId: number, operationId: string): Promise<unknown>;
+  // Resolves with the documentId of the exact document injected.
+  injectPageScript(tabId: number): Promise<string>;
+  collectSegments(tabId: number, documentId: string, operationId: string): Promise<unknown>;
   translate(request: {
     targetLanguage: string;
     segments: readonly SyntheticSegment[];
@@ -30,12 +39,13 @@ export interface SyntheticPipelineDeps {
   }): Promise<SyntheticSegment[]>;
   renderSegments(
     tabId: number,
+    documentId: string,
     operationId: string,
     segments: readonly SyntheticSegment[],
   ): Promise<unknown>;
   // Best-effort invalidation of the collected batch in the page.
   // Optional so unit seams can omit it; the background wires it.
-  invalidate?(tabId: number, operationId: string): Promise<unknown>;
+  invalidate?(tabId: number, documentId: string, operationId: string): Promise<unknown>;
   nextOperationId?: () => string;
 }
 
@@ -135,16 +145,22 @@ export function createSyntheticPipeline(deps: SyntheticPipelineDeps): SyntheticP
   let counter = 0;
   const nextOperationId =
     deps.nextOperationId ?? (() => `op-${String(++counter)}-${globalThis.crypto.randomUUID()}`);
-  let current: { controller: AbortController; tabId: number; operationId: string } | undefined;
+  let current:
+    | { controller: AbortController; tabId: number; operationId: string; documentId?: string }
+    | undefined;
 
   const stop = (): boolean => {
     if (!current) return false;
-    const { controller, tabId, operationId } = current;
+    const { controller, tabId, operationId, documentId } = current;
     controller.abort();
-    // Invalidate the collected batch in the page so even a render
-    // message already in flight is rejected there. Best effort: the
-    // abort already prevents this pipeline from sending one.
-    void deps.invalidate?.(tabId, operationId).catch(() => undefined);
+    // Invalidate the collected batch in the exact injected document
+    // so even a render message already in flight is rejected there.
+    // Best effort: the abort already prevents this pipeline from
+    // sending one. Before injection completes there is no document
+    // or batch to invalidate, and the abort prevents any collect.
+    if (documentId !== undefined) {
+      void deps.invalidate?.(tabId, documentId, operationId).catch(() => undefined);
+    }
     return true;
   };
 
@@ -155,7 +171,12 @@ export function createSyntheticPipeline(deps: SyntheticPipelineDeps): SyntheticP
     if (signal?.aborted) throw cancelledError();
     const controller = new AbortController();
     const operationId = nextOperationId();
-    const operation = { controller, tabId, operationId };
+    const operation: {
+      controller: AbortController;
+      tabId: number;
+      operationId: string;
+      documentId?: string;
+    } = { controller, tabId, operationId };
     current = operation;
     const onExternalAbort = (): void => {
       controller.abort();
@@ -165,9 +186,16 @@ export function createSyntheticPipeline(deps: SyntheticPipelineDeps): SyntheticP
       if (controller.signal.aborted) throw cancelledError();
     };
     try {
-      await deps.injectPageScript(tabId);
+      const documentId = await deps.injectPageScript(tabId);
       throwIfCancelled();
-      const segments = parseCollected(await deps.collectSegments(tabId, operationId), operationId);
+      if (typeof documentId !== "string" || documentId.length === 0) {
+        throw new SyntheticNativeError("invalid_document", "Injection returned no document id.");
+      }
+      operation.documentId = documentId;
+      const segments = parseCollected(
+        await deps.collectSegments(tabId, documentId, operationId),
+        operationId,
+      );
       throwIfCancelled();
       const translated = validateTranslated(
         segments,
@@ -176,7 +204,7 @@ export function createSyntheticPipeline(deps: SyntheticPipelineDeps): SyntheticP
       // A stop that landed while translating must never render,
       // even if the host answered at the same moment.
       throwIfCancelled();
-      const rendered = await deps.renderSegments(tabId, operationId, translated);
+      const rendered = await deps.renderSegments(tabId, documentId, operationId, translated);
       if (
         !isRecord(rendered) ||
         !hasExactKeys(rendered, ["ok", "operationId", "rendered"]) ||

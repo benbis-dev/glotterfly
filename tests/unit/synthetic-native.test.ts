@@ -336,31 +336,54 @@ describe("synthetic pipeline", () => {
     const { run } = createSyntheticPipeline({
       injectPageScript: (tabId) => {
         calls.push(`inject:${String(tabId)}`);
-        return Promise.resolve();
+        return Promise.resolve("document-1");
       },
-      collectSegments: (_tabId, operationId) => {
-        calls.push("collect");
+      collectSegments: (_tabId, documentId, operationId) => {
+        calls.push(`collect:${documentId}`);
         return Promise.resolve({ ok: true, operationId, segments });
       },
       translate: ({ targetLanguage, segments: input }) => {
         calls.push(`translate:${targetLanguage}:${String(input.length)}`);
         return Promise.resolve(input.map((s) => ({ id: s.id, text: `[fi] ${s.text}` })));
       },
-      renderSegments: (_tabId, operationId, input) => {
-        calls.push(`render:${String(input.length)}`);
+      renderSegments: (_tabId, documentId, operationId, input) => {
+        calls.push(`render:${documentId}:${String(input.length)}`);
         return Promise.resolve({ ok: true, operationId, rendered: input.length });
       },
     });
     await expect(run({ tabId: 7, targetLanguage: "fi" })).resolves.toEqual({ rendered: 2 });
-    expect(calls).toEqual(["inject:7", "collect", "translate:fi:2", "render:2"]);
+    expect(calls).toEqual([
+      "inject:7",
+      "collect:document-1",
+      "translate:fi:2",
+      "render:document-1:2",
+    ]);
+  });
+
+  it("fails closed before collect when injection returns no document id", async () => {
+    const collectSegments = vi.fn(() => Promise.resolve({ ok: true, segments }));
+    const translate = vi.fn(() => Promise.resolve([]));
+    const renderSegments = vi.fn(() => Promise.resolve({ ok: true, rendered: 0 }));
+    const { run } = createSyntheticPipeline({
+      injectPageScript: () => Promise.resolve(""),
+      collectSegments,
+      translate,
+      renderSegments,
+    });
+    await expect(run({ tabId: 1, targetLanguage: "fi" })).rejects.toMatchObject({
+      code: "invalid_document",
+    });
+    expect(collectSegments).not.toHaveBeenCalled();
+    expect(translate).not.toHaveBeenCalled();
+    expect(renderSegments).not.toHaveBeenCalled();
   });
 
   it("renders nothing when collection is hostile or oversize", async () => {
     const translate = vi.fn(() => Promise.resolve([]));
     const renderSegments = vi.fn(() => Promise.resolve({ ok: true, rendered: 0 }));
     const { run } = createSyntheticPipeline({
-      injectPageScript: () => Promise.resolve(),
-      collectSegments: (_tabId, operationId) =>
+      injectPageScript: () => Promise.resolve("document-1"),
+      collectSegments: (_tabId, _documentId, operationId) =>
         Promise.resolve({
           ok: true,
           operationId,
@@ -379,8 +402,8 @@ describe("synthetic pipeline", () => {
   it("renders nothing when translation fails", async () => {
     const renderSegments = vi.fn(() => Promise.resolve({ ok: true, rendered: 0 }));
     const { run } = createSyntheticPipeline({
-      injectPageScript: () => Promise.resolve(),
-      collectSegments: (_tabId, operationId) =>
+      injectPageScript: () => Promise.resolve("document-1"),
+      collectSegments: (_tabId, _documentId, operationId) =>
         Promise.resolve({ ok: true, operationId, segments }),
       translate: () => Promise.reject(new Error("outcome_unknown")),
       renderSegments,
@@ -395,8 +418,8 @@ describe("synthetic pipeline", () => {
     let releaseTranslate: (() => void) | undefined;
     let translateCalls = 0;
     const pipeline = createSyntheticPipeline({
-      injectPageScript: () => Promise.resolve(),
-      collectSegments: (_tabId, operationId) =>
+      injectPageScript: () => Promise.resolve("document-1"),
+      collectSegments: (_tabId, _documentId, operationId) =>
         Promise.resolve({ ok: true, operationId, segments }),
       translate: ({ segments: input, signal }) => {
         translateCalls += 1;
@@ -418,7 +441,7 @@ describe("synthetic pipeline", () => {
           );
         });
       },
-      renderSegments: (_tabId, operationId, input) => {
+      renderSegments: (_tabId, _documentId, operationId, input) => {
         void renderSegments();
         return Promise.resolve({ ok: true, operationId, rendered: input.length });
       },
@@ -436,7 +459,7 @@ describe("synthetic pipeline", () => {
     });
     expect(pipeline.stop()).toBe(true);
     await expect(pending).rejects.toMatchObject({ code: "cancelled" });
-    expect(invalidate).toHaveBeenCalledWith(5, "operation-1");
+    expect(invalidate).toHaveBeenCalledWith(5, "document-1", "operation-1");
     expect(renderSegments).not.toHaveBeenCalled();
     expect(releaseTranslate).toBeDefined();
     // Busy is released and an explicit retry is a new operation.

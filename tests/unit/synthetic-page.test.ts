@@ -10,7 +10,10 @@ import {
   type NativePort,
 } from "../../apps/extension/runtime/native-client";
 import { createSyntheticPipeline } from "../../apps/extension/runtime/synthetic-pipeline";
-import { createSyntheticPageHandler } from "../../apps/extension/runtime/synthetic-page";
+import {
+  createSyntheticPageHandler,
+  MAX_SYNTHETIC_CONSUMED_OPERATIONS,
+} from "../../apps/extension/runtime/synthetic-page";
 
 // Minimal fake DOM carrying exactly the surface the real DOM helpers
 // and the synthetic page handler use. The handler, pipeline, native
@@ -114,6 +117,17 @@ function pageHandler(document: FakeDocument) {
 
 function collect(handle: ReturnType<typeof pageHandler>, operationId: string) {
   return handle({ type: "synthetic.collect", operationId }, sender);
+}
+
+function renderBatch(handle: ReturnType<typeof pageHandler>, operationId: string, text: string) {
+  return handle(
+    {
+      type: "synthetic.render",
+      operationId,
+      segments: [{ id: "b00000", text }],
+    },
+    sender,
+  );
 }
 
 describe("synthetic page handler correlation", () => {
@@ -283,6 +297,86 @@ describe("synthetic page handler correlation", () => {
     expect(document.translations()).toEqual([]);
   });
 
+  it("rejects replay of an older operation after a later operation completes", () => {
+    const document = new FakeDocument();
+    document.addParagraph("Original A");
+    vi.stubGlobal("document", document);
+    const handle = pageHandler(document);
+
+    collect(handle, "operation-3");
+    expect(renderBatch(handle, "operation-3", "[fi] first")).toMatchObject({
+      ok: true,
+      rendered: 1,
+    });
+    collect(handle, "operation-4");
+    expect(renderBatch(handle, "operation-4", "[fi] second")).toMatchObject({
+      ok: true,
+      rendered: 1,
+    });
+    expect(document.translations()).toEqual(["[fi] second"]);
+
+    // Replay of operation-3 must stay rejected even though
+    // operation-4 was the most recently consumed id.
+    expect(collect(handle, "operation-3")).toEqual({
+      ok: false,
+      operationId: "operation-3",
+      segments: [],
+    });
+    expect(renderBatch(handle, "operation-3", "replay")).toMatchObject({
+      ok: false,
+      rendered: 0,
+    });
+    expect(document.translations()).toEqual(["[fi] second"]);
+
+    // A later invalidation must not reopen an older consumed id
+    // either, and the invalidated id itself stays consumed after a
+    // further operation completes.
+    expect(handle({ type: "synthetic.invalidate", operationId: "operation-5" }, sender)).toEqual({
+      ok: true,
+      operationId: "operation-5",
+      invalidated: false,
+    });
+    collect(handle, "operation-6");
+    expect(renderBatch(handle, "operation-6", "[fi] third")).toMatchObject({
+      ok: true,
+      rendered: 1,
+    });
+    expect(collect(handle, "operation-5")).toMatchObject({ ok: false, segments: [] });
+    expect(collect(handle, "operation-3")).toMatchObject({ ok: false, segments: [] });
+    expect(document.translations()).toEqual(["[fi] third"]);
+  });
+
+  it("fails closed at the consumed-operation bound without reopening old ids", () => {
+    const document = new FakeDocument();
+    document.addParagraph("Original A");
+    vi.stubGlobal("document", document);
+    const handle = pageHandler(document);
+
+    for (let index = 1; index < MAX_SYNTHETIC_CONSUMED_OPERATIONS; index += 1) {
+      const operationId = `operation-${String(index)}`;
+      expect(collect(handle, operationId)).toMatchObject({ ok: true });
+      expect(renderBatch(handle, operationId, `[fi] ${String(index)}`)).toMatchObject({
+        ok: true,
+        rendered: 1,
+      });
+    }
+    // One slot remains, reserved for the next pending operation. An
+    // unrelated invalidation cannot take it.
+    const lastId = `operation-${String(MAX_SYNTHETIC_CONSUMED_OPERATIONS)}`;
+    expect(collect(handle, lastId)).toMatchObject({ ok: true });
+    expect(
+      handle({ type: "synthetic.invalidate", operationId: "operation-other" }, sender),
+    ).toEqual({ ok: false, operationId: "operation-other", invalidated: false });
+    expect(renderBatch(handle, lastId, "[fi] last")).toMatchObject({ ok: true, rendered: 1 });
+
+    // At the bound, fresh operations and replays alike are rejected;
+    // no consumed id is evicted to make room.
+    expect(collect(handle, "operation-fresh")).toMatchObject({ ok: false, segments: [] });
+    expect(collect(handle, "operation-1")).toMatchObject({ ok: false, segments: [] });
+    expect(collect(handle, "operation-other")).toMatchObject({ ok: false, segments: [] });
+    expect(document.translations()).toEqual(["[fi] last"]);
+  });
+
   it("rejects malformed messages and other senders", () => {
     const document = new FakeDocument();
     document.addParagraph("Original A");
@@ -374,8 +468,8 @@ function composed() {
   let idCounter = 0;
   let operationCounter = 0;
   const pipeline = createSyntheticPipeline({
-    injectPageScript: () => Promise.resolve(),
-    collectSegments: (_tabId, operationId) =>
+    injectPageScript: () => Promise.resolve("document-a"),
+    collectSegments: (_tabId, _documentId, operationId) =>
       Promise.resolve(handle({ type: "synthetic.collect", operationId }, sender)),
     translate: createSyntheticNativeTranslator({
       connectNative: () => {
@@ -386,9 +480,9 @@ function composed() {
       nextId: () => `id-${String(++idCounter)}`,
       timeoutMs: 1_000,
     }),
-    renderSegments: (_tabId, operationId, segments) =>
+    renderSegments: (_tabId, _documentId, operationId, segments) =>
       Promise.resolve(handle({ type: "synthetic.render", operationId, segments }, sender)),
-    invalidate: (_tabId, operationId) =>
+    invalidate: (_tabId, _documentId, operationId) =>
       Promise.resolve(handle({ type: "synthetic.invalidate", operationId }, sender)),
     nextOperationId: () => `operation-${String(++operationCounter)}`,
   });
@@ -563,5 +657,142 @@ describe("page entrypoint build gate", () => {
       { ok: true, operationId: "operation-1", rendered: 2 },
     ]);
     expect(document.translations()).toEqual(["[fi] Original A", "[fi] Original B"]);
+  });
+});
+
+// Background entrypoint document pin: the actual background module,
+// pipeline, native client and page handlers, with only the browser
+// APIs, documents and native port faked. The fake tabs.sendMessage
+// follows Chrome targeting: a message carrying a documentId reaches
+// only that document and rejects once it is no longer current, a
+// message without one reaches whatever document is current.
+describe("background entrypoint document pin", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function loadBackground(options: {
+    injectionResults: unknown;
+    navigateAfterInject?: boolean;
+  }) {
+    vi.resetModules();
+    const documentA = new FakeDocument();
+    documentA.addParagraph("Original A");
+    const documentB = new FakeDocument();
+    documentB.addParagraph("Original B");
+    const contexts = {
+      "document-a": { document: documentA, handle: pageHandler(documentA) },
+      "document-b": { document: documentB, handle: pageHandler(documentB) },
+    };
+    let currentDocumentId: keyof typeof contexts = "document-a";
+    const sendMessageCalls: { tabId: number; message: unknown; options: unknown }[] = [];
+    const ports: FakePort[] = [];
+    const listeners: ((
+      message: unknown,
+      sender: unknown,
+      respond: (response: unknown) => void,
+    ) => void)[] = [];
+    vi.stubGlobal("document", documentA);
+    vi.stubGlobal("__GLOTTERFLY_SYNTHETIC_NATIVE__", true);
+    vi.stubGlobal("defineBackground", (callback: () => void) => callback);
+    vi.stubGlobal("browser", {
+      runtime: {
+        id: "ext-id",
+        getManifest: () => ({ version: "0.5.0", permissions: ["nativeMessaging"] }),
+        connectNative: () => {
+          const port = new FakePort();
+          ports.push(port);
+          return port;
+        },
+        onMessage: {
+          addListener: (listener: (typeof listeners)[number]) => {
+            listeners.push(listener);
+          },
+        },
+      },
+      scripting: {
+        executeScript: () => {
+          // Injection completes in document A; the tab may then
+          // navigate to document B, which already has a listener
+          // from an earlier injection, before collect is sent.
+          if (options.navigateAfterInject) currentDocumentId = "document-b";
+          return Promise.resolve(options.injectionResults);
+        },
+      },
+      tabs: {
+        sendMessage: (
+          tabId: number,
+          message: unknown,
+          messageOptions?: { frameId?: number; documentId?: string },
+        ) => {
+          sendMessageCalls.push({ tabId, message, options: messageOptions });
+          if (messageOptions?.documentId && messageOptions.documentId !== currentDocumentId) {
+            return Promise.reject(new Error("document is no longer current"));
+          }
+          const context = contexts[currentDocumentId];
+          vi.stubGlobal("document", context.document);
+          return Promise.resolve(context.handle(message, sender));
+        },
+      },
+    });
+    const specifier = "../../apps/extension/entrypoints/background";
+    const module = (await import(/* @vite-ignore */ specifier)) as { default: () => void };
+    module.default();
+    const listener = listeners[0];
+    if (!listener) throw new Error("expected a background listener");
+    const send = (message: unknown): Promise<unknown> =>
+      new Promise((resolve) => {
+        listener(message, { id: "ext-id", url: "chrome-extension://ext-id/popup.html" }, resolve);
+      });
+    return { documentA, documentB, ports, send, sendMessageCalls };
+  }
+
+  it("pins collect and render to the injected document", async () => {
+    const { documentA, documentB, ports, send, sendMessageCalls } = await loadBackground({
+      injectionResults: [{ frameId: 0, documentId: "document-a" }],
+    });
+    const pending = send({ type: "synthetic.translatePage", tabId: 7, targetLanguage: "fi" });
+    await vi.waitFor(() => {
+      expect(ports).toHaveLength(1);
+    });
+    const port = ports[0];
+    if (!port) throw new Error("expected a native port");
+    port.hello("synthetic-1");
+    port.completeTranslate("synthetic-2", [{ id: "b00000", text: "[fi] Original A" }]);
+    await expect(pending).resolves.toEqual({ ok: true, rendered: 1 });
+    expect(documentA.translations()).toEqual(["[fi] Original A"]);
+    expect(documentB.translations()).toEqual([]);
+    expect(sendMessageCalls.map((call) => call.options)).toEqual([
+      { frameId: 0, documentId: "document-a" },
+      { frameId: 0, documentId: "document-a" },
+    ]);
+  });
+
+  it("never collects from a document navigated to after injection", async () => {
+    const { documentB, ports, send, sendMessageCalls } = await loadBackground({
+      injectionResults: [{ frameId: 0, documentId: "document-a" }],
+      navigateAfterInject: true,
+    });
+    await expect(
+      send({ type: "synthetic.translatePage", tabId: 7, targetLanguage: "fi" }),
+    ).resolves.toEqual({ ok: false, error: "synthetic_failed" });
+    // Nothing was collected from B, so nothing reached the host and
+    // B was never written to.
+    expect(ports).toHaveLength(0);
+    expect(documentB.translations()).toEqual([]);
+    expect(sendMessageCalls.map((call) => call.options)).toEqual([
+      { frameId: 0, documentId: "document-a" },
+    ]);
+  });
+
+  it("fails closed when injection returns no documentId", async () => {
+    const { ports, send, sendMessageCalls } = await loadBackground({
+      injectionResults: [{ frameId: 0 }],
+    });
+    await expect(
+      send({ type: "synthetic.translatePage", tabId: 7, targetLanguage: "fi" }),
+    ).resolves.toEqual({ ok: false, error: "synthetic_failed" });
+    expect(sendMessageCalls).toEqual([]);
+    expect(ports).toHaveLength(0);
   });
 });

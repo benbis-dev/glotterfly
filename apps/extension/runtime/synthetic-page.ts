@@ -12,8 +12,12 @@
 // nodes before the first DOM write, so a mutated, removed, stale or
 // partial batch writes nothing at all. Each operation is one-shot:
 // a render, invalidate or replacement collect consumes it, and a
-// replayed operation id is rejected.
+// replayed operation id is rejected for the rest of this document's
+// lifetime. Consumed ids are kept under an explicit bound; once it
+// is reached new operations fail closed instead of evicting an old
+// id and silently reopening it.
 
+export const MAX_SYNTHETIC_CONSUMED_OPERATIONS = 128;
 export const MAX_SYNTHETIC_PAGE_SEGMENTS = 32;
 export const MAX_SYNTHETIC_PAGE_SEGMENT_CHARS = 2_000;
 export const MAX_SYNTHETIC_PAGE_TOTAL_CHARS = 8_000;
@@ -79,15 +83,25 @@ export function createSyntheticPageHandler<E extends SyntheticPageElement>(
 ): (rawMessage: unknown, sender: { id?: string }) => SyntheticPageResponse | undefined {
   let pendingOperationId: string | undefined;
   let collectedById = new Map<string, Collected<E>>();
-  // The most recently consumed operation id. A collect or render
-  // replaying it is rejected even though no batch is pending.
-  let consumedOperationId: string | undefined;
+  // Every consumed operation id in this document, bounded by
+  // MAX_SYNTHETIC_CONSUMED_OPERATIONS. A collect or render replaying
+  // any of them is rejected even though no batch is pending.
+  // Admission below always reserves a slot for the pending
+  // operation, so consuming it can never overflow the bound or
+  // force an eviction.
+  const consumedOperationIds = new Set<string>();
 
   const consumePending = (): void => {
-    if (pendingOperationId !== undefined) consumedOperationId = pendingOperationId;
+    if (pendingOperationId !== undefined) consumedOperationIds.add(pendingOperationId);
     pendingOperationId = undefined;
     collectedById = new Map();
   };
+
+  // Whether one more id can be remembered on top of the consumed
+  // set and the pending operation's reserved slot.
+  const canRememberAnother = (): boolean =>
+    consumedOperationIds.size + (pendingOperationId === undefined ? 0 : 1) <
+    MAX_SYNTHETIC_CONSUMED_OPERATIONS;
 
   return (rawMessage, sender) => {
     if (!deps.runtimeId || sender.id !== deps.runtimeId) return undefined;
@@ -99,7 +113,14 @@ export function createSyntheticPageHandler<E extends SyntheticPageElement>(
       if (!operationId || !hasExactKeys(message, ["type", "operationId"])) {
         return { ok: false, operationId: operationId ?? "", segments: [] };
       }
-      if (operationId === pendingOperationId || operationId === consumedOperationId) {
+      if (
+        operationId === pendingOperationId ||
+        consumedOperationIds.has(operationId) ||
+        // Fail closed at the bound: admitting this operation would
+        // leave no slot to remember it once consumed, unless an
+        // older id were evicted and reopened.
+        !canRememberAnother()
+      ) {
         return { ok: false, operationId, segments: [] };
       }
       // A new operation supersedes any previous one: restore the old
@@ -124,7 +145,7 @@ export function createSyntheticPageHandler<E extends SyntheticPageElement>(
         total += text.length;
       });
       if (segments.length === 0) {
-        consumedOperationId = operationId;
+        consumedOperationIds.add(operationId);
         return { ok: false, operationId, segments: [] };
       }
       pendingOperationId = operationId;
@@ -140,9 +161,22 @@ export function createSyntheticPageHandler<E extends SyntheticPageElement>(
       // Remember the invalidated id even when nothing is pending, so
       // a collect or render for it arriving afterwards is rejected.
       const wasPending = operationId === pendingOperationId;
-      if (wasPending) consumePending();
-      consumedOperationId = operationId;
-      return { ok: true, operationId, invalidated: wasPending };
+      if (wasPending) {
+        consumePending();
+        return { ok: true, operationId, invalidated: true };
+      }
+      if (consumedOperationIds.has(operationId)) {
+        return { ok: true, operationId, invalidated: false };
+      }
+      if (!canRememberAnother()) {
+        // At the bound this id cannot be remembered without
+        // evicting an older one or taking the pending operation's
+        // reserved slot, so fail closed. New collects are rejected
+        // at the bound too, so the id still cannot be admitted.
+        return { ok: false, operationId, invalidated: false };
+      }
+      consumedOperationIds.add(operationId);
+      return { ok: true, operationId, invalidated: false };
     }
 
     if (message.type === "synthetic.render") {

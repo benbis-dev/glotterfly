@@ -263,12 +263,19 @@ Included:
   on a new port. One synthetic translation runs at a time.
 - Collection and rendering are bound to a per-operation id and the
   exact original text of every collected node in the injected top
-  frame. Render prevalidates the whole returned set against the
-  current nodes before the first DOM write, so a mutated, removed,
-  stale or partial batch writes nothing. The page listener is
-  registered only in the synthetic build; the default build keeps
-  only the inspect action and cannot collect or render synthetic
-  messages.
+  frame. Collect, render and invalidate messages are pinned to the
+  exact `documentId` the injection landed in (missing document id
+  fails closed, no new permission), so a navigation between
+  injection and collect cannot deliver the operation to a
+  replacement document. Render prevalidates the whole returned set
+  against the current nodes before the first DOM write, so a
+  mutated, removed, stale or partial batch writes nothing. Each
+  operation id is one-shot for the document's lifetime: consumed
+  ids are remembered under an explicit bound (128 per document)
+  and new operations fail closed at the bound rather than evicting
+  and reopening an old id. The page listener is registered only in
+  the synthetic build; the default build keeps only the inspect
+  action and cannot collect or render synthetic messages.
 - The popup button stops the in-flight operation: the background
   aborts only that operation, disconnects its native port through
   the AbortSignal, invalidates the collected batch in the page so
