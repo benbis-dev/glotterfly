@@ -49,28 +49,126 @@ async function withTimeout(promise, ms, label) {
   }
 }
 
-function run(command, args) {
-  const result = spawnSync(command, args, { encoding: "utf8", timeout: 30_000 });
+function run(command, args, env) {
+  const result = spawnSync(command, args, {
+    encoding: "utf8",
+    timeout: 30_000,
+    env: env ? { ...process.env, ...env } : process.env,
+  });
   return {
     status: result.status,
     stdout: (result.stdout ?? "").trim(),
     stderr: (result.stderr ?? "").trim(),
+    error: result.error ? result.error.message : null,
   };
 }
 
-function regQuery() {
-  return run("reg.exe", ["query", REGISTRY_KEY, "/ve", "/reg:64"]);
+// Exact registry key state via .NET, 64-bit HKCU view. A nonzero
+// reg.exe exit is not proof of absence: a key without a default
+// value, or an access failure, also exits nonzero, and deleting
+// after reg add /f could then remove a preexisting registration.
+// OpenSubKey returns null only when the exact key is absent and
+// throws on access failure, so every error here fails closed.
+function registryState() {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "try {",
+    "  $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey(" +
+      "[Microsoft.Win32.RegistryHive]::CurrentUser, " +
+      "[Microsoft.Win32.RegistryView]::Registry64)",
+    "  try {",
+    "    $key = $base.OpenSubKey($env:GLOTTERFLY_WITNESS_REGISTRY_SUBKEY, $false)",
+    "    if ($null -eq $key) {",
+    "      ConvertTo-Json -InputObject @{ exists = $false; defaultValue = $null } -Compress",
+    "    } else {",
+    "      try {",
+    "        $value = $key.GetValue('', $null)",
+    "        ConvertTo-Json -InputObject @{ exists = $true; defaultValue = $value } -Compress",
+    "      } finally { $key.Dispose() }",
+    "    }",
+    "  } finally { $base.Dispose() }",
+    "} catch {",
+    "  [Console]::Error.WriteLine($_.Exception.Message)",
+    "  exit 1",
+    "}",
+  ].join("\n");
+  const result = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    GLOTTERFLY_WITNESS_REGISTRY_SUBKEY: `Software\\Chromium\\NativeMessagingHosts\\${HOST_NAME}`,
+  });
+  assert(
+    result.error === null && result.status === 0 && result.stdout !== "",
+    `registry state query failed closed: status=${result.status} ` +
+      `error=${result.error} stderr=${result.stderr}`,
+  );
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    throw new Error(`registry state query returned unparseable output: ${result.stdout}`);
+  }
+  assert(
+    parsed !== null &&
+      typeof parsed === "object" &&
+      typeof parsed.exists === "boolean" &&
+      (parsed.defaultValue === null || typeof parsed.defaultValue === "string"),
+    `registry state query returned unexpected shape: ${result.stdout}`,
+  );
+  return parsed;
 }
 
-function hostProcesses() {
-  const script =
-    "Get-CimInstance Win32_Process | " +
-    "Where-Object { $_.CommandLine -like '*native-host*main.ts*' } | " +
-    "Select-Object ProcessId, Name | ConvertTo-Json -Compress";
-  const result = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
-  if (result.status !== 0 || result.stdout === "") return [];
-  const parsed = JSON.parse(result.stdout);
-  return Array.isArray(parsed) ? parsed : [parsed];
+// Exact host processes for this checkout and this fixture origin
+// only. The entry path and origin travel in the environment, not on
+// the collector command line, and the collector is powershell.exe,
+// so it can never match its own node.exe filter. Any query, parse
+// or shape failure throws: an empty list means the query succeeded
+// and found no exact host, never that the query failed.
+function hostProcesses(extensionId) {
+  const entry = join(ROOT, "packages", "native-host", "scripts", "..", "src", "main.ts");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "try {",
+    "  $found = @(Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\" " +
+      "-ErrorAction Stop | Where-Object {",
+    "    $null -ne $_.CommandLine -and " +
+      "$_.CommandLine.Contains($env:GLOTTERFLY_WITNESS_HOST_ENTRY) -and " +
+      "$_.CommandLine.Contains($env:GLOTTERFLY_WITNESS_HOST_ORIGIN)",
+    "  } | Select-Object ProcessId, Name, CommandLine)",
+    "  ConvertTo-Json -InputObject $found -Compress",
+    "} catch {",
+    "  [Console]::Error.WriteLine($_.Exception.Message)",
+    "  exit 1",
+    "}",
+  ].join("\n");
+  const result = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    GLOTTERFLY_WITNESS_HOST_ENTRY: entry,
+    GLOTTERFLY_WITNESS_HOST_ORIGIN: `chrome-extension://${extensionId}/`,
+  });
+  assert(
+    result.error === null && result.status === 0 && result.stdout !== "",
+    `host process query failed closed: status=${result.status} ` +
+      `error=${result.error} stderr=${result.stderr}`,
+  );
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    throw new Error(`host process query returned unparseable output: ${result.stdout}`);
+  }
+  assert(Array.isArray(parsed), `host process query returned non-array: ${result.stdout}`);
+  for (const proc of parsed) {
+    assert(
+      proc !== null &&
+        typeof proc === "object" &&
+        Number.isInteger(proc.ProcessId) &&
+        proc.ProcessId > 0 &&
+        proc.Name === "node.exe" &&
+        typeof proc.CommandLine === "string" &&
+        proc.CommandLine.includes(entry) &&
+        proc.CommandLine.includes(`chrome-extension://${extensionId}/`),
+      `host process query returned unexpected entry: ${JSON.stringify(proc)}`,
+    );
+  }
+  return parsed;
 }
 
 function encodeFrame(message) {
@@ -223,10 +321,11 @@ async function main() {
     browserLabel: "Playwright Chromium, not Chrome stable",
   });
 
-  const preexisting = regQuery();
+  const preexisting = registryState();
   assert(
-    preexisting.status !== 0,
-    `refusing to overwrite a preexisting registration at ${REGISTRY_KEY}: ${preexisting.stdout}`,
+    preexisting.exists === false,
+    `refusing to overwrite a preexisting registration at ${REGISTRY_KEY}: ` +
+      JSON.stringify(preexisting),
   );
   evidence("registry-precheck", { key: REGISTRY_KEY, view: "HKCU 64-bit", present: false });
 
@@ -234,6 +333,7 @@ async function main() {
   let context;
   let wrongContext;
   let registered = false;
+  let manifestPath = null;
   try {
     const fixture = await launchFixture(join(workDir, "profile"), FIXTURE_DIR);
     context = fixture.context;
@@ -247,7 +347,7 @@ async function main() {
 
     await directLauncherCheck(extensionId);
 
-    const manifestPath = join(workDir, `${HOST_NAME}.json`);
+    manifestPath = join(workDir, `${HOST_NAME}.json`);
     await writeFile(
       manifestPath,
       `${JSON.stringify(
@@ -276,11 +376,12 @@ async function main() {
     ]);
     assertEqual(add.status, 0, `reg add succeeds: ${add.stderr}`);
     registered = true;
-    const query = regQuery();
-    assertEqual(query.status, 0, "reg query after add succeeds");
-    assert(
-      query.stdout.includes(manifestPath),
-      `registry default value points at witness manifest: ${query.stdout}`,
+    const afterAdd = registryState();
+    assertEqual(afterAdd.exists, true, "registry key exists after add");
+    assertEqual(
+      afterAdd.defaultValue,
+      manifestPath,
+      "registry default value is exactly the witness manifest",
     );
     evidence("registry-registered", {
       key: REGISTRY_KEY,
@@ -318,40 +419,79 @@ async function main() {
     );
     evidence("browser-translate", translated);
 
-    const running = hostProcesses();
-    assert(running.length >= 1, "host process is running after browser launch");
+    const running = hostProcesses(extensionId);
+    assertEqual(running.length, 1, "exactly one exact host process after browser launch");
     evidence("host-process", { processes: running });
 
-    // Kill the host mid-request. The fixture must surface
-    // outcome_unknown, nothing may respawn or replay on its own, and
-    // only an explicit new request reconnects for hello and status.
+    // Kill the host mid-request. Capture the precise PID before
+    // sending, synchronise on the actual first chunk arriving in
+    // the fixture page, then kill that one PID directly with
+    // taskkill. No fresh process query and no PowerShell startup
+    // sits between first chunk and kill, so the 32 segment fake
+    // translation (about 25 ms per segment) cannot complete first:
+    // at first chunk roughly 31 segments remain. The fixture must
+    // surface outcome_unknown, nothing may respawn or replay on
+    // its own, and only an explicit new request reconnects.
+    const hostPid = running[0].ProcessId;
     const many = Array.from({ length: 32 }, (_unused, index) => ({
       id: `seg-${index}`,
       text: `Synthetic segment ${index}.`,
     }));
-    const pending = sendFixture(page, { kind: "translate", segments: many });
-    await delay(250);
-    const beforeKill = hostProcesses();
-    assert(beforeKill.length >= 1, "host process present before kill");
-    for (const proc of beforeKill) {
-      run("powershell.exe", [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `Stop-Process -Id ${proc.ProcessId} -Force`,
-      ]);
+    await page.evaluate((segments) => {
+      const state = { chunks: [], terminal: null };
+      globalThis.__glotterflyWitness = state;
+      const port = chrome.runtime.connect({ name: "fixture-observe" });
+      port.onMessage.addListener((message) => {
+        if (message.event === "chunk") state.chunks.push(message);
+        if (message.event === "result" || message.event === "error") {
+          state.terminal = message;
+        }
+      });
+      port.postMessage({ kind: "translate", segments });
+    }, many);
+    const readObserved = () =>
+      page.evaluate(() => {
+        const state = globalThis.__glotterflyWitness;
+        return { chunkCount: state.chunks.length, terminal: state.terminal };
+      });
+    let observed = await readObserved();
+    const chunkDeadline = Date.now() + 20_000;
+    while (observed.chunkCount < 1 && observed.terminal === null) {
+      assert(Date.now() < chunkDeadline, "timed out waiting for first translate chunk");
+      await delay(10);
+      observed = await readObserved();
     }
-    const killed = await withTimeout(pending, 20_000, "killed translate reply");
-    assertEqual(killed.reply.event, "error", "killed translate is an error");
-    assertEqual(killed.reply.terminal, "outcome_unknown", "killed translate outcome unknown");
-    assertEqual(killed.reply.code, "port_disconnected", "killed translate disconnect code");
+    assert(
+      observed.chunkCount >= 1 && observed.chunkCount < many.length,
+      `first chunk witnessed before kill, got ${observed.chunkCount} of ${many.length}`,
+    );
+    assertEqual(observed.terminal, null, "no terminal reply before kill");
+    const chunksBeforeKill = observed.chunkCount;
+    const kill = run("taskkill.exe", ["/PID", String(hostPid), "/F"]);
+    assertEqual(kill.status, 0, `taskkill exact host PID ${hostPid}: ${kill.stderr}`);
+    const terminalDeadline = Date.now() + 20_000;
+    while (observed.terminal === null) {
+      assert(Date.now() < terminalDeadline, "timed out waiting for killed translate terminal");
+      await delay(25);
+      observed = await readObserved();
+    }
+    assertEqual(observed.terminal.event, "error", "killed translate is an error");
+    assertEqual(observed.terminal.terminal, "outcome_unknown", "killed translate outcome unknown");
+    assertEqual(observed.terminal.code, "port_disconnected", "killed translate disconnect code");
+    assert(
+      observed.chunkCount < many.length,
+      `kill landed during request: ${observed.chunkCount} of ${many.length} chunks delivered`,
+    );
     evidence("host-killed", {
-      killedPids: beforeKill.map((proc) => proc.ProcessId),
-      reply: killed,
+      killedPid: hostPid,
+      chunksBeforeKill,
+      chunksDelivered: observed.chunkCount,
+      segmentsRequested: many.length,
+      terminal: observed.terminal,
     });
 
     await delay(1_500);
-    assertEqual(hostProcesses().length, 0, "no host respawn or auto-replay after kill");
+    assertEqual(hostProcesses(extensionId).length, 0, "no host respawn or auto-replay after kill");
     evidence("no-auto-replay", { hostProcessesAfterWait: 0, waitedMs: 1_500 });
 
     const statusAfter = await withTimeout(
@@ -360,8 +500,9 @@ async function main() {
       "status after kill",
     );
     assertEqual(statusAfter.event, "result", "explicit reconnect status result");
-    assert(hostProcesses().length >= 1, "explicit reconnect relaunched the host");
-    evidence("reconnect-status", statusAfter);
+    const relaunched = hostProcesses(extensionId);
+    assertEqual(relaunched.length, 1, "explicit reconnect relaunched exactly one host");
+    evidence("reconnect-status", { status: statusAfter, processes: relaunched });
 
     // A different extension ID is denied by allowed_origins.
     const wrongDir = join(workDir, "wrong-extension");
@@ -406,10 +547,20 @@ async function main() {
     if (wrongContext) await wrongContext.close().catch(() => undefined);
     if (context) await context.close().catch(() => undefined);
     if (registered) {
+      // Delete only the exact registration this run created: if the
+      // key now holds anything else, refuse rather than remove a
+      // registration that is not ours.
+      const beforeRemove = registryState();
+      assertEqual(beforeRemove.exists, true, "witness registration still present at cleanup");
+      assertEqual(
+        beforeRemove.defaultValue,
+        manifestPath,
+        "refusing to delete a registration that is not the witness manifest",
+      );
       const remove = run("reg.exe", ["delete", REGISTRY_KEY, "/f", "/reg:64"]);
       assertEqual(remove.status, 0, `reg delete succeeds: ${remove.stderr}`);
-      const after = regQuery();
-      assert(after.status !== 0, "registration absent after cleanup");
+      const after = registryState();
+      assertEqual(after.exists, false, "registration truly absent after cleanup");
       evidence("registry-removed", { key: REGISTRY_KEY, view: "HKCU 64-bit", present: false });
     }
     await rm(workDir, { recursive: true, force: true }).catch(() => undefined);

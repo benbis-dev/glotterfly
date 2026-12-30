@@ -76,6 +76,26 @@ function send(request, onMessage) {
   return id;
 }
 
+// Observed translate for the Windows witness: the fixture page
+// opens this port and receives every host reply as it arrives, so
+// the witness can synchronise on the actual first chunk before
+// killing the host mid-request. Extension pages only; the fixture
+// has no content scripts. Synthetic segments only, as below.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "fixture-observe") return;
+  port.onMessage.addListener((message) => {
+    if (message.kind !== "translate" || !Array.isArray(message.segments)) return;
+    send(
+      {
+        op: "translate",
+        targetLanguage: "fi",
+        segments: message.segments,
+      },
+      (reply) => port.postMessage(reply),
+    );
+  });
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.kind === "hello") {
     send({ op: "hello", client: "glotterfly-fixture", protocol: 1 }, sendResponse);
