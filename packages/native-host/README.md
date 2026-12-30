@@ -28,3 +28,33 @@ Manual disposable Windows check, Chrome only:
 
 Nothing here is installed on a user's machine by the product, and
 the product extension does not request `nativeMessaging`.
+
+Automated Windows transport witness:
+`tests/windows/native-messaging-witness.mjs` registers the fixture
+host per user (HKCU, Chromium key) for the exact fixture extension
+ID in Playwright Chromium, drives a real `connectNative` port
+through the candidate `.cmd` launcher, and removes the registration
+again. It passed once at PR #19 head
+`e96373db047b4e39a482cdd5854edc7d92f29121` on Windows Server 2025
+x64 with Node 24.24.0 and Playwright Chromium 151.0.7922.34:
+https://github.com/benbis-dev/glotterfly/actions/runs/52770195387
+(job 163332731202). This repository does not include a Windows
+workflow for the witness, so that run is retained evidence, not a
+recurring check.
+
+To run it manually, use only an isolated disposable Windows machine
+or VM, from the repository root:
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm exec playwright install chromium
+node tests/windows/native-messaging-witness.mjs
+```
+
+Playwright Chromium is not Chrome stable (Chrome stable removed
+`--load-extension` in Chrome 137), and the Chromium HKCU key is not
+the Google Chrome key the manual script writes. The recorded run
+does not qualify a clean Windows 11 standard-user install,
+SmartScreen, a machine without Node, signed packaging, an installer,
+or live OAuth. The manual Chrome check above is still required
+before any claim that the Windows Chrome path works end to end.
