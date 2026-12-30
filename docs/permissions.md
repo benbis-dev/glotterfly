@@ -13,3 +13,14 @@ The bootstrap requests the minimum permissions needed for the planned manual wor
 | `https://api.openai.com/*`  | Model listing and Responses API calls from the privileged extension runtime.                                                                                     |
 
 The project does not request `<all_urls>` in the bootstrap. Any future host permission must be separately justified and reviewed.
+
+## Synthetic variant only
+
+Building with `GLOTTERFLY_SYNTHETIC_NATIVE=1` produces a separate
+extension named "Glotterfly Synthetic" that additionally requests
+`nativeMessaging`, solely to run the user-initiated fake companion
+pipeline in a disposable profile. The default build does not request
+it, constructs no native client, and answers synthetic requests as
+unavailable. The synthetic variant is not a release artifact, holds
+no credential, and makes no provider call. Adding `nativeMessaging`
+to the product build remains a separate reviewed decision.

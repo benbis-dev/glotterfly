@@ -21,6 +21,17 @@ const inferenceRespondSchema = z
     targetLanguage: targetLanguageSchema,
   })
   .strict();
+// Synthetic variant only: the popup asks the privileged background
+// to run the fake native companion pipeline on the tab the user
+// acted on. The message carries a tab id and a canonical language
+// tag only, never page text, a URL, a host name or a provider choice.
+const syntheticTranslatePageSchema = z
+  .object({
+    type: z.literal("synthetic.translatePage"),
+    tabId: z.number().int().nonnegative(),
+    targetLanguage: targetLanguageSchema,
+  })
+  .strict();
 const stopTranslationSchema = z.object({ type: z.literal("translation.stop") }).strict();
 const restoreSchema = z.object({ type: z.literal("translation.restore") }).strict();
 
@@ -30,6 +41,7 @@ export const runtimeMessageSchema = z.discriminatedUnion("type", [
   stopTranslationSchema,
   restoreSchema,
   inferenceRespondSchema,
+  syntheticTranslatePageSchema,
 ]);
 
 export type RuntimeMessage = z.infer<typeof runtimeMessageSchema>;

@@ -227,6 +227,69 @@ deployment, spending and release. Cross-process single ownership,
 credential storage and provider policy confirmation remain open gates
 before any real credential exists.
 
+## Slice 3 scope: synthetic product integration
+
+Slice 3 wires the actual user-initiated pipeline to the fake
+companion, in an explicitly opted-in synthetic variant only.
+Building with `GLOTTERFLY_SYNTHETIC_NATIVE=1` produces an extension
+named "Glotterfly Synthetic" whose manifest additionally requests
+`nativeMessaging`. The default build is unchanged: same name, same
+permissions, no native client constructed, and synthetic requests
+answered as unavailable.
+
+Included:
+
+- Popup action in the synthetic variant only: the user picks a
+  target language and clicks translate on the active tab. Nothing
+  runs on page load or without that click.
+- The privileged background injects the page script into that tab
+  under `activeTab`, collects bounded readable segments (at most 32,
+  2,000 characters each, 8,000 total), re-validates them at the
+  privileged boundary, and sends only those segments plus a
+  canonical language tag to the fixed fake host
+  `dev.benbis.glotterfly.prototype`. No caller can supply a host,
+  URL, endpoint, model or credential.
+- Hello must complete with the `fake-translate` capability before
+  any page text is sent. The native port has an explicit
+  awaiting-hello then awaiting-result phase and a closed message
+  schema: a duplicate hello, a chunk or completion for the
+  translate id before hello, or an unknown extra field fails the
+  request closed and exactly one translate is ever sent. Host
+  output is validated field by field: exact request id, chunk
+  sequence, segment ids drawn only from the request, no
+  duplicates, bounded text, complete set before the terminal
+  result is accepted. Disconnect or timeout is `outcome_unknown`,
+  renders nothing, and is never resent; retry is a new user click
+  on a new port. One synthetic translation runs at a time.
+- Collection and rendering are bound to a per-operation id and the
+  exact original text of every collected node in the injected top
+  frame. Collect, render and invalidate messages are pinned to the
+  exact `documentId` the injection landed in (missing document id
+  fails closed, no new permission), so a navigation between
+  injection and collect cannot deliver the operation to a
+  replacement document. Render prevalidates the whole returned set
+  against the current nodes before the first DOM write, so a
+  mutated, removed, stale or partial batch writes nothing. Each
+  operation id is one-shot for the document's lifetime: consumed
+  ids are remembered under an explicit bound (128 per document)
+  and new operations fail closed at the bound rather than evicting
+  and reopening an old id. The page listener is registered only in
+  the synthetic build; the default build keeps only the inspect
+  action and cannot collect or render synthetic messages.
+- The popup button stops the in-flight operation: the background
+  aborts only that operation, disconnects its native port through
+  the AbortSignal, invalidates the collected batch in the page so
+  a late render is rejected, and releases the busy state.
+- Validated results render back into the same tab with
+  `textContent`, bilingual, after restoring any previous synthetic
+  rendering. Page code never sees a credential, host name or URL.
+
+Excluded: OAuth, tokens, provider calls, persistence, installer,
+registration on a user machine, spending, deployment and release.
+The synthetic variant must never be shipped as the product
+extension; a release artifact check for the fake capability and the
+synthetic name remains required before any distribution.
+
 ## Next gates
 
 1. Independent review of this slice at exact head.
