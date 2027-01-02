@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FrameDecoder, encodeFrame } from "../../packages/native-host/src/framing";
-import { SYNTHETIC_STORE_FILENAME } from "../../packages/native-host/src/synthetic-account-store";
+import { NativeHostSession } from "../../packages/native-host/src/host";
+import {
+  SYNTHETIC_STORE_FILENAME,
+  SyntheticAccountStore,
+} from "../../packages/native-host/src/synthetic-account-store";
 
 const CLIENT = "synthetic-client";
 const SUBJECT = "synthetic-subject-a";
@@ -94,6 +98,30 @@ async function waitForRefresh(): Promise<void> {
   });
 }
 
+it.each([
+  ["auth.cancel", "auth_cancelled"],
+  ["logout", "auth_logout"],
+  ["auth.start", "auth_replaced"],
+])("reports the store sign-in interruption caused by %s", async (op, code) => {
+  const replies: Reply[] = [];
+  const host = new NativeHostSession((message) => replies.push(message), {
+    syntheticAccount: {
+      store: new SyntheticAccountStore({ directory, expectedClientId: CLIENT }),
+      identity: { clientId: CLIENT, subject: SUBJECT },
+      refreshSimulation: () => Promise.resolve("ok" as const),
+    },
+  });
+  await host.handle({ v: 1, id: "h", op: "hello", protocol: 1, client: "glotterfly-fixture" });
+  // Interrupt before the first store await resumes.
+  const pending = host.handle({ v: 1, id: "first", op: "auth.start" });
+  await Promise.all([pending, host.handle({ v: 1, id: "next", op })]);
+  expect(replies.find((reply) => reply["id"] === "first")).toMatchObject({
+    terminal: "cancelled",
+    code,
+  });
+  expect(replies.find((reply) => reply["id"] === "next")).toMatchObject({ terminal: "completed" });
+});
+
 describe("synthetic account host processes", () => {
   it.each([
     { reason: "EOF", code: 0 },
@@ -141,7 +169,7 @@ describe("synthetic account host processes", () => {
   it("recovers across restarts without accepting or returning identity over IPC", async () => {
     const first = await launch();
     expect(first.hello).toMatchObject({
-      capabilities: ["fake-translate", "synthetic-account-store"],
+      capabilities: ["synthetic-account-store"],
       accountState: "signed_out",
     });
     expect(await first.request("auth.start")).toMatchObject({ signedIn: true, generation: 1 });
@@ -169,6 +197,30 @@ describe("synthetic account host processes", () => {
     for (const value of [CLIENT, SUBJECT, EMAIL, String(hostId), "authority", "revision"]) {
       expect(wire).not.toContain(value);
     }
+  });
+
+  it("rejects fake translation after reconnect and after another port switches accounts", async () => {
+    const first = await launch();
+    await first.request("auth.start");
+    await first.close();
+    const host = await launch();
+    expect(host.hello).toMatchObject({ capabilities: ["synthetic-account-store"], generation: 1 });
+    const unavailable = { terminal: "failed_before_start", code: "translate_unavailable" };
+    async function checkTranslation() {
+      const result = await host.request("translate", {
+        targetLanguage: "fi",
+        segments: [{ id: "a", text: "Hello" }],
+      });
+      expect(result).toMatchObject(unavailable);
+      expect(await host.request("translate.cancel", { targetId: result["id"] })).toMatchObject(
+        unavailable,
+      );
+    }
+    await checkTranslation();
+    const other = await launch({ GLOTTERFLY_SYNTHETIC_SUBJECT: "synthetic-subject-b" });
+    expect(await other.request("auth.start")).toMatchObject({ signedIn: true });
+    await checkTranslation();
+    expect(host.replies.some((reply) => reply["event"] === "chunk")).toBe(false);
   });
 
   it("isolates subjects sharing an email and refuses a different issued client", async () => {
@@ -207,7 +259,7 @@ describe("synthetic account host processes", () => {
     await waitForRefresh();
     const waiting = waiter.request("auth.refresh");
     expect(await waiter.request("auth.cancel")).toMatchObject({ outcome: "cancelled" });
-    expect(await waiting).toMatchObject({ terminal: "cancelled" });
+    expect(await waiting).toMatchObject({ terminal: "cancelled", code: "auth_cancelled" });
     for (const op of ["auth.refresh", "auth.start"]) {
       expect(await other.request(op)).toMatchObject({ code: "store_lock_contended" });
     }
@@ -252,7 +304,7 @@ describe("synthetic account host processes", () => {
     const refresh = host.request("auth.refresh");
     await waitForRefresh();
     expect(await host.request("logout")).toMatchObject({ outcome: "cleared_uncertain" });
-    expect(await refresh).toMatchObject({ terminal: "cancelled" });
+    expect(await refresh).toMatchObject({ terminal: "cancelled", code: "auth_logout" });
     expect(await host.request("status")).toMatchObject({ accountState: "signed_out" });
     expect(await host.request("auth.refresh")).toMatchObject({ code: "not_signed_in" });
     expect(readFileSync(counter, "utf8")).toBe("refresh\n");

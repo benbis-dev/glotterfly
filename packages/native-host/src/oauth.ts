@@ -652,7 +652,7 @@ function aborted(signal: AbortSignal): boolean {
   return signal.aborted;
 }
 
-function abortCode(signal: AbortSignal): string {
+export function abortCode(signal: AbortSignal): string {
   const reason: unknown = signal.reason;
   return typeof reason === "string" && ABORT_CODES.has(reason) ? reason : "auth_cancelled";
 }

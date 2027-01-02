@@ -1,4 +1,4 @@
-import { SyntheticOAuthFlow, type SyntheticAuthConfig } from "./oauth.ts";
+import { SyntheticOAuthFlow, abortCode, type SyntheticAuthConfig } from "./oauth.ts";
 import {
   SyntheticAccountStoreError,
   type SyntheticAccountStore,
@@ -194,7 +194,7 @@ export class NativeHostSession {
         return;
       }
       this.greeted = true;
-      const capabilities = ["fake-translate"];
+      const capabilities = this.syntheticAccount ? [] : ["fake-translate"];
       if (this.syntheticAuth !== undefined) capabilities.push("synthetic-auth");
       if (this.syntheticAccount !== undefined) capabilities.push("synthetic-account-store");
       this.complete(request.id, {
@@ -210,6 +210,14 @@ export class NativeHostSession {
       return;
     }
 
+    // Fake translation tracks only the port's generation, not durable account switches.
+    if (
+      this.syntheticAccount &&
+      (request.op === "translate" || request.op === "translate.cancel")
+    ) {
+      this.fail(id, "translate_unavailable", "Translation is unavailable on the account fixture.");
+      return;
+    }
     switch (request.op) {
       case "status":
         this.complete(request.id, {
@@ -285,7 +293,7 @@ export class NativeHostSession {
       if (!(error instanceof SyntheticAccountStoreError) || error.code === "store_write_unknown") {
         this.fail(id, "auth_commit_unknown", message, "outcome_unknown");
       } else if (error.code === "cancelled") {
-        this.fail(id, "auth_cancelled", message, "cancelled");
+        this.fail(id, abortCode(signal), message, "cancelled");
       } else if (error.code === "stale_generation" || error.code === "stale_revision") {
         this.fail(id, "auth_commit_stale", message, "failed");
       } else if (error.code === "requires_relogin") {
@@ -321,10 +329,7 @@ export class NativeHostSession {
         return;
       }
       if (signal.aborted) {
-        const reason: unknown = signal.reason;
-        const code =
-          reason === "auth_logout" || reason === "auth_replaced" ? reason : "auth_cancelled";
-        this.fail(id, code, "Sign-in was not completed.", "cancelled");
+        this.fail(id, abortCode(signal), "Sign-in was not completed.", "cancelled");
         return;
       }
       identity = { clientId: outcome.clientId, subject: outcome.subject };
@@ -368,7 +373,7 @@ export class NativeHostSession {
     const result = await account.store.refresh(authority, account.refreshSimulation, { signal });
     if (this.disposed) return;
     if (result.outcome === "cancelled") {
-      this.fail(id, "auth_cancelled", "Refresh was cancelled.", "cancelled");
+      this.fail(id, abortCode(signal), "Refresh was cancelled.", "cancelled");
     } else if (result.outcome === "outcome_unknown") {
       this.fail(id, "refresh_outcome_unknown", "Sign out and sign in again.", "outcome_unknown");
     } else {

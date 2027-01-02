@@ -305,7 +305,13 @@ invalidates a pending attempt. The process fixture instead supplies an
 already validated synthetic pair. Email never selects an account.
 
 `hello` and `status` expose bounded state, not identity, ticket or
-authority. `auth.refresh` accepts no account selector. Refresh uses the
+authority. The account fixture omits `fake-translate` and rejects both
+`translate` and `translate.cancel` with `translate_unavailable`: a port's
+local generation cannot track durable account changes across ports.
+Cancelled account operations distinguish explicit `auth_cancelled` from
+`auth_logout` and sign-in replacement (`auth_replaced`).
+
+`auth.refresh` accepts no account selector. Refresh uses the
 store's generation check and bounded exclusive lock. Revocation clears
 locally; unknown refresh requires sign-in again. A durability fence
 requires explicit logout before either IPC sign-in path can proceed.
