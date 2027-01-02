@@ -290,6 +290,31 @@ The synthetic variant must never be shipped as the product
 extension; a release artifact check for the fake capability and the
 synthetic name remains required before any distribution.
 
+## Slice 4: synthetic account host integration
+
+Only the unregistered synthetic entrypoint and tests opt into the
+disposable plaintext store. The normal launcher still uses `main.ts`
+without a store or auth configuration. No registration, permission,
+live sign-in, provider request or credential storage is added.
+
+The loopback test flow starts a sign-in ticket before opening the
+browser. Only after the identity checks above does it bind the validated
+subject to that exact issued client ID. Commit requires both the original
+installation identity and revision; logout or replacing the directory
+invalidates a pending attempt. The process fixture instead supplies an
+already validated synthetic pair. Email never selects an account.
+
+`hello` and `status` expose bounded state, not identity, ticket or
+authority. `auth.refresh` accepts no account selector. Refresh uses the
+store's generation check and bounded exclusive lock. Revocation clears
+locally; unknown refresh requires sign-in again. A durability fence
+requires explicit logout before either IPC sign-in path can proceed.
+Port EOF cancels other work but lets an accepted logout finish its bounded
+lock wait and clear state without replying. An unconfirmed logout
+reports `outcome_unknown`. A dead writer's lock is never stolen; discard
+the disposable directory after stopping all test processes. This is not
+a Windows named mutex, protected store or durability qualification.
+
 ## Next gates
 
 1. Independent review of this slice at exact head.

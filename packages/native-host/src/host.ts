@@ -1,5 +1,11 @@
 import { SyntheticOAuthFlow, type SyntheticAuthConfig } from "./oauth.ts";
 import {
+  SyntheticAccountStoreError,
+  type SyntheticAccountStore,
+  type SyntheticRefreshSimulation,
+  type SyntheticValidatedIdentity,
+} from "./synthetic-account-store.ts";
+import {
   HOST_VERSION,
   PROTOCOL_VERSION,
   ProtocolError,
@@ -7,6 +13,7 @@ import {
   parseHostRequest,
   type HostMessage,
   type Segment,
+  type TerminalState,
 } from "./protocol.ts";
 
 export interface HostOptions {
@@ -28,6 +35,14 @@ export interface HostOptions {
    * crosses IPC in either direction.
    */
   syntheticAuth?: SyntheticAuthConfig;
+  syntheticAccount?: SyntheticAccountConfig;
+}
+
+export interface SyntheticAccountConfig {
+  store: SyntheticAccountStore;
+  /** Already validated fixture, ignored whenever synthetic OAuth is configured. */
+  identity?: SyntheticValidatedIdentity;
+  refreshSimulation: SyntheticRefreshSimulation;
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -64,11 +79,8 @@ export const MAX_SESSION_REQUESTS = 128;
  * Reconnect is for hello and status only; retrying translation or
  * sign-in needs explicit user action in a later slice.
  *
- * Synthetic only. There is no account, no credential and no provider
- * call. The generation counter models the account-switch and logout
- * invalidation a real broker needs; cross-process single ownership
- * (a Windows named mutex or equivalent) is required before any real
- * credential exists and is deliberately not faked here.
+ * Only tests and the unregistered synthetic entrypoint supply a
+ * disposable account store. No credentials or live provider.
  */
 export class NativeHostSession {
   private readonly emitMessage: (message: HostMessage) => void;
@@ -76,6 +88,7 @@ export class NativeHostSession {
   private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly onFatal: (() => void) | undefined;
   private readonly syntheticAuth: SyntheticAuthConfig | undefined;
+  private readonly syntheticAccount: SyntheticAccountConfig | undefined;
   private greeted = false;
   private disposed = false;
   private generation = 0;
@@ -83,7 +96,8 @@ export class NativeHostSession {
   private readonly seenIds = new Set<string>();
   private readonly completedIds = new Set<string>();
   private inFlight: { id: string; controller: AbortController } | null = null;
-  private authInFlight: { id: string; controller: AbortController } | null = null;
+  private authInFlight: { refresh: boolean; controller: AbortController } | null = null;
+  private logoutInFlight = false;
 
   constructor(emit: (message: HostMessage) => void, options: HostOptions = {}) {
     this.emitMessage = emit;
@@ -91,6 +105,7 @@ export class NativeHostSession {
     this.sleep = options.sleep ?? defaultSleep;
     this.onFatal = options.onFatal;
     this.syntheticAuth = options.syntheticAuth;
+    this.syntheticAccount = options.syntheticAccount;
   }
 
   /** True once the session has failed closed or been disposed. */
@@ -105,13 +120,7 @@ export class NativeHostSession {
    */
   private fatal(): void {
     if (this.disposed) return;
-    this.disposed = true;
-    this.generation += 1;
-    this.signedIn = false;
-    this.inFlight?.controller.abort();
-    this.inFlight = null;
-    this.authInFlight?.controller.abort("auth_disposed");
-    this.authInFlight = null;
+    this.dispose();
     this.onFatal?.();
   }
 
@@ -127,9 +136,14 @@ export class NativeHostSession {
     }
   }
 
-  private fail(id: string, code: string, message: string): void {
+  private fail(
+    id: string,
+    code: string,
+    message: string,
+    terminal: Exclude<TerminalState, "completed"> = "failed_before_start",
+  ): void {
     this.completedIds.add(id);
-    this.emit({ v: 1, id, event: "error", terminal: "failed_before_start", code, message });
+    this.emit({ v: 1, id, event: "error", terminal, code, message });
   }
 
   private complete(id: string, fields: Record<string, unknown>): void {
@@ -180,15 +194,14 @@ export class NativeHostSession {
         return;
       }
       this.greeted = true;
+      const capabilities = ["fake-translate"];
+      if (this.syntheticAuth !== undefined) capabilities.push("synthetic-auth");
+      if (this.syntheticAccount !== undefined) capabilities.push("synthetic-account-store");
       this.complete(request.id, {
         protocol: PROTOCOL_VERSION,
         hostVersion: HOST_VERSION,
-        capabilities:
-          this.syntheticAuth === undefined
-            ? ["fake-translate"]
-            : ["fake-translate", "synthetic-auth"],
-        signedIn: this.signedIn,
-        generation: this.generation,
+        capabilities,
+        ...this.accountFields(),
       });
       return;
     }
@@ -200,16 +213,16 @@ export class NativeHostSession {
     switch (request.op) {
       case "status":
         this.complete(request.id, {
-          signedIn: this.signedIn,
+          ...this.accountFields(),
           authPending: this.authInFlight !== null,
-          generation: this.generation,
         });
         return;
       case "auth.start":
-        await this.startAuth(request.id);
+      case "auth.refresh":
+        await this.authenticate(request.id, request.op === "auth.refresh");
         return;
       case "auth.cancel":
-        if (this.syntheticAuth === undefined) {
+        if (this.syntheticAuth === undefined && this.syntheticAccount === undefined) {
           this.fail(request.id, "auth_unavailable", "Sign-in is not available in this prototype.");
         } else if (this.authInFlight !== null) {
           this.authInFlight.controller.abort("auth_cancelled");
@@ -219,11 +232,7 @@ export class NativeHostSession {
         }
         return;
       case "logout":
-        this.generation += 1;
-        this.signedIn = false;
-        this.inFlight?.controller.abort();
-        this.authInFlight?.controller.abort("auth_logout");
-        this.complete(request.id, { signedIn: false, generation: this.generation });
+        await this.logout(request.id);
         return;
       case "translate.cancel": {
         if (this.inFlight?.id === request.targetId) {
@@ -242,73 +251,175 @@ export class NativeHostSession {
     }
   }
 
-  /**
-   * One synthetic sign-in attempt, held in flight until its single
-   * terminal outcome. A second auth.start replaces a pending attempt:
-   * the old listener closes, its state dies with it, and its request
-   * ends cancelled. Only a bounded signed-in flag crosses IPC; the
-   * authorize URL, state, code, verifier and tokens never do.
-   */
-  private async startAuth(id: string): Promise<void> {
-    if (this.syntheticAuth === undefined) {
+  private accountFields(): Record<string, unknown> {
+    if (!this.syntheticAccount) return { signedIn: this.signedIn, generation: this.generation };
+    const { signedIn, generation, state, requiresRelogin } = this.syntheticAccount.store.status();
+    return { signedIn, generation, accountState: state, requiresRelogin };
+  }
+
+  private async authenticate(id: string, refresh: boolean): Promise<void> {
+    const account = this.syntheticAccount;
+    if (refresh ? !account : !this.syntheticAuth && !account?.identity) {
       this.fail(id, "auth_unavailable", "Sign-in is not available in this prototype.");
+      return;
+    }
+    if (this.logoutInFlight || (this.authInFlight && (refresh || this.authInFlight.refresh))) {
+      this.fail(id, "busy", "Another account operation is in flight.");
       return;
     }
     this.authInFlight?.controller.abort("auth_replaced");
     const controller = new AbortController();
-    const attempt = { id, controller };
+    const { signal } = controller;
+    const attempt = { refresh, controller };
     this.authInFlight = attempt;
-    this.signedIn = false;
-    const generation = this.generation;
-    let outcome;
     try {
-      outcome = await new SyntheticOAuthFlow(this.syntheticAuth).run(controller.signal);
-    } catch {
-      // The flow returns outcomes instead of throwing; anything that
-      // still escapes is an unknown outcome, never a silent retry.
-      outcome = { kind: "outcome_unknown", code: "auth_exchange_unknown" } as const;
+      if (refresh && account) {
+        await this.refresh(id, account, signal);
+      } else {
+        this.signedIn = false;
+        await this.startAuth(id, signal);
+      }
+    } catch (error) {
+      if (this.disposed) return;
+      const message = "Account operation was not completed.";
+      if (!(error instanceof SyntheticAccountStoreError) || error.code === "store_write_unknown") {
+        this.fail(id, "auth_commit_unknown", message, "outcome_unknown");
+      } else if (error.code === "cancelled") {
+        this.fail(id, "auth_cancelled", message, "cancelled");
+      } else if (error.code === "stale_generation" || error.code === "stale_revision") {
+        this.fail(id, "auth_commit_stale", message, "failed");
+      } else if (error.code === "requires_relogin") {
+        this.fail(id, error.code, "Sign out before signing in again.");
+      } else if (error.code === "store_write_failed") {
+        this.fail(id, "auth_commit_failed", message, "failed");
+      } else if (error.code === "client_binding_mismatch" || error.code === "store_malformed") {
+        this.fail(id, "store_unavailable", message);
+      } else {
+        this.fail(id, error.code, message);
+      }
+    } finally {
+      if (this.authInFlight === attempt) this.authInFlight = null;
     }
-    if (this.disposed) return;
-    // Final state-commit boundary. Cancel, logout or replacement can
-    // land after identity validation resolves but before this
-    // continuation runs, so ownership and the controller are
-    // rechecked here, before the slot is cleared: a stale attempt
-    // cannot set signedIn or claim completion, and clearing only
-    // ever removes this attempt's own slot.
-    const stillOwner = this.authInFlight === attempt;
-    if (stillOwner) this.authInFlight = null;
-    if (
-      outcome.kind === "completed" &&
-      stillOwner &&
-      !controller.signal.aborted &&
-      generation === this.generation
-    ) {
-      this.signedIn = true;
-      this.complete(id, { signedIn: true, generation: this.generation });
+  }
+
+  private async startAuth(id: string, signal: AbortSignal): Promise<void> {
+    const account = this.syntheticAccount;
+    let generation = this.generation;
+    // Both IPC paths must respect a durability fence, even with a fixture identity.
+    const ticket = account ? await account.store.beginSignIn({ signal }) : undefined;
+    let identity = account?.identity;
+    if (this.syntheticAuth) {
+      let outcome;
+      try {
+        outcome = await new SyntheticOAuthFlow(this.syntheticAuth).run(signal);
+      } catch {
+        outcome = { kind: "outcome_unknown", code: "auth_exchange_unknown" } as const;
+      }
+      if (this.disposed) return;
+      if (outcome.kind !== "completed") {
+        this.fail(id, outcome.code, "Sign-in was not completed.", outcome.kind);
+        return;
+      }
+      if (signal.aborted) {
+        const reason: unknown = signal.reason;
+        const code =
+          reason === "auth_logout" || reason === "auth_replaced" ? reason : "auth_cancelled";
+        this.fail(id, code, "Sign-in was not completed.", "cancelled");
+        return;
+      }
+      identity = { clientId: outcome.clientId, subject: outcome.subject };
+    }
+    if (account && ticket && identity) {
+      const result = await account.store.commitSignIn(identity, ticket, { signal });
+      generation = result.generation;
+    }
+    if (this.closed) return;
+    if (signal.aborted) {
+      // A blind rollback could clear a newer session in another process.
+      this.fail(id, "auth_commit_unknown", "Sign-in could not be confirmed.", "outcome_unknown");
       return;
     }
-    const terminal =
-      outcome.kind === "completed"
-        ? "cancelled"
-        : outcome.kind === "cancelled"
-          ? "cancelled"
-          : outcome.kind;
-    const reason: unknown = controller.signal.reason;
-    const code =
-      outcome.kind === "completed"
-        ? typeof reason === "string" &&
-          ["auth_cancelled", "auth_logout", "auth_replaced", "auth_disposed"].includes(reason)
-          ? reason
-          : "auth_logout"
-        : outcome.code;
-    this.completedIds.add(id);
-    this.emit({
-      v: 1,
-      id,
-      event: "error",
-      terminal,
-      code,
-      message: "Sign-in was not completed.",
+    this.signedIn = true;
+    this.complete(id, {
+      signedIn: true,
+      generation,
+      ...(account ? { accountState: "signed_in", requiresRelogin: false } : {}),
+    });
+  }
+
+  private async refresh(
+    id: string,
+    account: SyntheticAccountConfig,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { state, authority, requiresRelogin } = account.store.status();
+    if (state === "unavailable") {
+      this.fail(id, "store_unavailable", "Account state is unavailable.");
+      return;
+    }
+    if (!authority) {
+      if (requiresRelogin) {
+        this.fail(id, "requires_relogin", "Sign out before signing in again.");
+      } else {
+        this.fail(id, "not_signed_in", "Sign in first.");
+      }
+      return;
+    }
+    const result = await account.store.refresh(authority, account.refreshSimulation, { signal });
+    if (this.disposed) return;
+    if (result.outcome === "cancelled") {
+      this.fail(id, "auth_cancelled", "Refresh was cancelled.", "cancelled");
+    } else if (result.outcome === "outcome_unknown") {
+      this.fail(id, "refresh_outcome_unknown", "Sign out and sign in again.", "outcome_unknown");
+    } else {
+      const signedIn = result.outcome === "refreshed";
+      this.complete(id, {
+        signedIn,
+        generation: result.generation,
+        outcome: result.outcome,
+        accountState: signedIn ? "signed_in" : "signed_out",
+        requiresRelogin: false,
+      });
+    }
+  }
+
+  private async logout(id: string): Promise<void> {
+    if (this.logoutInFlight) {
+      this.fail(id, "busy", "Sign-out is already in flight.");
+      return;
+    }
+    this.generation += 1;
+    this.signedIn = false;
+    this.inFlight?.controller.abort();
+    this.authInFlight?.controller.abort("auth_logout");
+    if (!this.syntheticAccount) {
+      this.complete(id, { signedIn: false, generation: this.generation });
+      return;
+    }
+    this.logoutInFlight = true;
+    let result;
+    try {
+      result = await this.syntheticAccount.store.signOut();
+    } catch {
+      if (!this.disposed) {
+        this.fail(
+          id,
+          "logout_outcome_unknown",
+          "Sign-out could not be confirmed.",
+          "outcome_unknown",
+        );
+      }
+      return;
+    } finally {
+      this.logoutInFlight = false;
+    }
+    if (this.disposed) return;
+    this.complete(id, {
+      signedIn: false,
+      generation: result.generation,
+      outcome: result.outcome,
+      accountState: "signed_out",
+      requiresRelogin: false,
     });
   }
 
@@ -366,7 +477,11 @@ export class NativeHostSession {
     }
   }
 
-  /** Port disconnect or stdin EOF. Cancels work, emits nothing further. */
+  get drainingLogout(): boolean {
+    return this.logoutInFlight;
+  }
+
+  /** Disconnect cancels other work but lets accepted logout finish silently. */
   dispose(): void {
     this.disposed = true;
     this.generation += 1;

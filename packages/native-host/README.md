@@ -2,10 +2,18 @@
 
 Candidate TypeScript and Node host for the native token broker in
 `docs/native-token-broker-decision.md`. Synthetic only: fake
-translation, no credentials, no provider calls, no persistence.
+translation, no credentials, no live provider calls. The default
+entrypoint has no persistence.
 Slice 2 adds a synthetic loopback OAuth flow (`src/oauth.ts`) behind a
 test-only seam; the entrypoint passes no auth configuration, so
 sign-in stays unavailable when the host is run directly.
+
+`src/synthetic-main.ts` is an unregistered process fixture for
+`tests/unit/synthetic-account-host.test.ts`. Only use disposable
+synthetic identities and directories: the store is plaintext, not
+credential storage. The fixture simulates refresh and local logout.
+It never uses live auth. A killed writer can leave a lock behind;
+discard the disposable directory rather than stealing the lock.
 
 Run it directly (Node 22.18 or later, type stripping):
 
