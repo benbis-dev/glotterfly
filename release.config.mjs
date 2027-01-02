@@ -1,6 +1,6 @@
 export default {
   branches: ["main"],
-  repositoryUrl: "https://github.com/benbis-dev/glotterfly.git",
+  repositoryUrl: "https://github.com/taibenvenuti/glotterfly.git",
   tagFormat: "v${version}",
 
   plugins: [
