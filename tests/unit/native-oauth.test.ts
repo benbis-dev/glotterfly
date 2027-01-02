@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -19,6 +22,7 @@ import {
   type SyntheticOAuthProvider,
 } from "../../packages/native-host/src/oauth";
 import type { HostMessage } from "../../packages/native-host/src/protocol";
+import { SyntheticAccountStore } from "../../packages/native-host/src/synthetic-account-store";
 
 // Slice 2 witness suite. The fake provider below is test-only: it runs
 // on 127.0.0.1 with synthetic keys, codes and tokens, and no test here
@@ -303,6 +307,7 @@ const providers: FakeProvider[] = [];
 async function makeSession(
   overrides: Partial<SyntheticAuthConfig> = {},
   provider = new FakeProvider(),
+  store?: SyntheticAccountStore,
 ): Promise<Session> {
   await provider.start();
   providers.push(provider);
@@ -314,6 +319,15 @@ async function makeSession(
     },
     {
       segmentDelayMs: 0,
+      ...(store
+        ? {
+            syntheticAccount: {
+              store,
+              identity: { clientId: CLIENT_ID, subject: "ignored-fixture" },
+              refreshSimulation: () => Promise.resolve("ok" as const),
+            },
+          }
+        : {}),
       syntheticAuth: {
         provider: provider.asProvider(),
         openBrowser: browser.open,
@@ -421,6 +435,74 @@ function rawRequest(options: {
 }
 
 describe("synthetic native OAuth", () => {
+  it.each(["success", "logout", "reset", "bad_nonce", "wrong_client"])(
+    "binds only validated identity to the original store attempt: %s",
+    async (scenario) => {
+      const directory = mkdtempSync(join(tmpdir(), "glotterfly-oauth-store-"));
+      try {
+        const expectedClientId = scenario === "wrong_client" ? "other-client" : CLIENT_ID;
+        const store = new SyntheticAccountStore({ directory, expectedClientId });
+        const provider = new FakeProvider();
+        if (scenario === "bad_nonce") provider.identityMode = "bad_nonce";
+        const session = await makeSession({}, provider, store);
+        const { pending, authorizeUrl } = await startAuth(session);
+        const initial = store.status();
+        expect(initial.hostId).toBeTypeOf("string");
+        if (scenario === "logout") await store.signOut();
+        if (scenario === "reset") {
+          rmSync(directory, { recursive: true });
+          const replacement = await store.beginSignIn();
+          expect(replacement.revision).toBe(initial.revision);
+          expect(replacement.hostId).not.toBe(initial.hostId);
+        }
+        await driveBrowser(authorizeUrl);
+        await pending;
+        const result = terminal(session.messages, "a1");
+        if (scenario === "success") {
+          expect(result).toMatchObject({ signedIn: true, generation: 1 });
+          expect(store.status().authority).toMatchObject({ clientId: CLIENT_ID, subject: SUBJECT });
+        } else {
+          expect(store.status().authority).toBeNull();
+          const code =
+            scenario === "bad_nonce"
+              ? "auth_identity_failed"
+              : scenario === "wrong_client"
+                ? "store_unavailable"
+                : "auth_commit_stale";
+          expect(result).toMatchObject({ event: "error", terminal: "failed", code });
+        }
+        await session.host.handle({ v: 1, id: "s1", op: "status" });
+        const wire = JSON.stringify(session.messages);
+        for (const value of [SUBJECT, CLIENT_ID, String(initial.hostId), "revision", "authority"]) {
+          expect(wire).not.toContain(value);
+        }
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("IPC logout cancels the replacement OAuth attempt and clears stored authority", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "glotterfly-oauth-store-"));
+    try {
+      const store = new SyntheticAccountStore({ directory, expectedClientId: CLIENT_ID });
+      await store.signIn({ clientId: CLIENT_ID, subject: SUBJECT });
+      const session = await makeSession({}, new FakeProvider(), store);
+      const first = await startAuth(session, "a1", 0);
+      const second = await startAuth(session, "a2", 1);
+      await first.pending;
+      expect(terminal(session.messages, "a1")).toMatchObject({ code: "auth_replaced" });
+      await session.host.handle({ v: 1, id: "l1", op: "logout" });
+      await second.pending;
+      expect(terminal(session.messages, "a2")).toMatchObject({ code: "auth_logout" });
+      expect(terminal(session.messages, "l1")).toMatchObject({ outcome: "cleared" });
+      expect(store.status()).toMatchObject({ state: "signed_out", authority: null });
+      expect(session.provider.tokenHits).toBe(0);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("pins the required direct scope to the auth-siwc constant", () => {
     expect(NATIVE_REQUIRED_DIRECT_SCOPE).toBe(REQUIRED_DIRECT_SCOPE);
   });

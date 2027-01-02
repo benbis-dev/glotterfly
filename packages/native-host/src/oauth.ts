@@ -84,8 +84,7 @@ export interface SyntheticIdentityInput {
  * Cryptographic identity gate, injected so the host takes no JOSE
  * dependency in this slice. Implementations must verify signature,
  * issuer, exact audience, expiry and nonce with a reviewed JOSE
- * library and resolve with a bounded subject. The subject is checked
- * and discarded; it never reaches IPC.
+ * library and resolve with a bounded subject for host-only binding.
  */
 export type SyntheticIdentityValidator = (
   input: SyntheticIdentityInput,
@@ -105,7 +104,7 @@ export interface SyntheticAuthConfig {
 }
 
 export type SyntheticAuthOutcome =
-  | { kind: "completed" }
+  | { kind: "completed"; subject: string; clientId: string }
   | { kind: "cancelled"; code: string }
   | { kind: "failed"; code: string }
   | { kind: "failed_before_start"; code: string }
@@ -207,7 +206,8 @@ export class SyntheticOAuthFlow {
    */
   async run(signal: AbortSignal): Promise<SyntheticAuthOutcome> {
     const { provider } = this.config;
-    if (!CLIENT_ID.test(provider.clientId)) {
+    const { clientId } = provider;
+    if (!CLIENT_ID.test(clientId)) {
       return { kind: "failed_before_start", code: "auth_provider_invalid" };
     }
     let endpoint: URL;
@@ -245,7 +245,7 @@ export class SyntheticOAuthFlow {
     let consumed = false;
 
     const server = createServer({ maxHeaderSize: 16_384 }, (req, res) => {
-      const verdict = this.judgeCallback(req, port, state, provider.clientId);
+      const verdict = this.judgeCallback(req, port, state, clientId);
       if (verdict.action === "bad_attempt") {
         badAttempts += 1;
         if (badAttempts >= this.maxBadAttempts && !consumed) {
@@ -324,7 +324,7 @@ export class SyntheticOAuthFlow {
     const redirectUri = `http://127.0.0.1:${String(port)}${LOOPBACK_CALLBACK_PATH}`;
     const authorizeUrl = new URL(endpoint.toString());
     authorizeUrl.searchParams.set("response_type", "code");
-    authorizeUrl.searchParams.set("client_id", provider.clientId);
+    authorizeUrl.searchParams.set("client_id", clientId);
     authorizeUrl.searchParams.set("redirect_uri", redirectUri);
     authorizeUrl.searchParams.set("scope", SYNTHETIC_SCOPES.join(" "));
     authorizeUrl.searchParams.set("state", state);
@@ -395,7 +395,7 @@ export class SyntheticOAuthFlow {
         : { kind: "failed", code: "auth_malformed_callback" };
     }
 
-    return this.exchangeOnce(verdict.code, verifier, redirectUri, nonce, signal);
+    return this.exchangeOnce(verdict.code, verifier, redirectUri, nonce, clientId, signal);
   }
 
   /**
@@ -510,6 +510,7 @@ export class SyntheticOAuthFlow {
     verifier: string,
     redirectUri: string,
     nonce: string,
+    clientId: string,
     signal: AbortSignal,
   ): Promise<SyntheticAuthOutcome> {
     const { provider } = this.config;
@@ -527,7 +528,7 @@ export class SyntheticOAuthFlow {
           code,
           codeVerifier: verifier,
           redirectUri,
-          clientId: provider.clientId,
+          clientId,
           signal: controller.signal,
         }),
       () => {
@@ -566,7 +567,7 @@ export class SyntheticOAuthFlow {
         this.config.validateIdentity({
           idToken: tokens.idToken,
           nonce,
-          clientId: provider.clientId,
+          clientId,
         }),
       () => undefined,
     );
@@ -577,9 +578,8 @@ export class SyntheticOAuthFlow {
       return { kind: "failed", code: "auth_identity_failed" };
     }
     if (aborted(signal)) return { kind: "cancelled", code: abortCode(signal) };
-    // Bounded fake success only. No token or subject is retained, no
-    // session is persisted and no inference is enabled by this slice.
-    return { kind: "completed" };
+    // Host-only identity. Never forward the outcome object to IPC.
+    return { kind: "completed", subject, clientId };
   }
 }
 
@@ -652,7 +652,7 @@ function aborted(signal: AbortSignal): boolean {
   return signal.aborted;
 }
 
-function abortCode(signal: AbortSignal): string {
+export function abortCode(signal: AbortSignal): string {
   const reason: unknown = signal.reason;
   return typeof reason === "string" && ABORT_CODES.has(reason) ? reason : "auth_cancelled";
 }
