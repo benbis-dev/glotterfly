@@ -632,6 +632,22 @@ export class SyntheticAccountStore {
     };
   }
 
+  async refreshStatus(signal: AbortSignal): Promise<SyntheticAccountSnapshot> {
+    const snapshot = this.status();
+    if (snapshot.authority || !snapshot.requiresRelogin) return snapshot;
+    // A live writer also raises the fence. Never follow it to a different session.
+    return this.withLock(signal, () => {
+      const current = this.status();
+      if (
+        current.authority &&
+        (current.hostId !== snapshot.hostId || current.revision !== snapshot.revision)
+      ) {
+        throw new SyntheticAccountStoreError("stale_revision");
+      }
+      return current;
+    });
+  }
+
   /**
    * Start a delayed sign-in attempt and mint its complete fence
    * ticket. Call this at the actual attempt start, before any
@@ -1089,14 +1105,16 @@ export class SyntheticAccountStore {
   }
 
   private ensureDirectory(): void {
-    if (existsSync(this.directory)) {
-      const info = lstatSync(this.directory);
-      if (!info.isDirectory() || info.isSymbolicLink()) {
-        throw new SyntheticAccountStoreError("store_unavailable");
+    try {
+      if (!existsSync(this.directory)) {
+        mkdirSync(this.directory, { recursive: true, mode: 0o700 });
       }
-      return;
+      const info = lstatSync(this.directory);
+      if (info.isDirectory() && !info.isSymbolicLink()) return;
+    } catch {
+      throw new SyntheticAccountStoreError("store_unavailable");
     }
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    throw new SyntheticAccountStoreError("store_unavailable");
   }
 
   /**

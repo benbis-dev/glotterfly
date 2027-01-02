@@ -96,7 +96,11 @@ export class NativeHostSession {
   private readonly seenIds = new Set<string>();
   private readonly completedIds = new Set<string>();
   private inFlight: { id: string; controller: AbortController } | null = null;
-  private authInFlight: { refresh: boolean; controller: AbortController } | null = null;
+  private authInFlight: {
+    refresh: boolean;
+    controller: AbortController;
+    settled: Promise<void>;
+  } | null = null;
   private logoutInFlight = false;
 
   constructor(emit: (message: HostMessage) => void, options: HostOptions = {}) {
@@ -278,39 +282,49 @@ export class NativeHostSession {
     this.authInFlight?.controller.abort("auth_replaced");
     const controller = new AbortController();
     const { signal } = controller;
-    const attempt = { refresh, controller };
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const attempt = { refresh, controller, settled, started: false };
     this.authInFlight = attempt;
     try {
       if (refresh && account) {
         await this.refresh(id, account, signal);
       } else {
         this.signedIn = false;
-        await this.startAuth(id, signal);
+        await this.startAuth(id, signal, attempt);
       }
     } catch (error) {
       if (this.disposed) return;
       const message = "Account operation was not completed.";
+      const terminal = attempt.started ? "failed" : "failed_before_start";
       if (!(error instanceof SyntheticAccountStoreError) || error.code === "store_write_unknown") {
         this.fail(id, "auth_commit_unknown", message, "outcome_unknown");
       } else if (error.code === "cancelled") {
         this.fail(id, abortCode(signal), message, "cancelled");
       } else if (error.code === "stale_generation" || error.code === "stale_revision") {
-        this.fail(id, "auth_commit_stale", message, "failed");
+        this.fail(id, "auth_commit_stale", message, terminal);
       } else if (error.code === "requires_relogin") {
-        this.fail(id, error.code, "Sign out before signing in again.");
+        this.fail(id, error.code, "Sign out before signing in again.", terminal);
       } else if (error.code === "store_write_failed") {
-        this.fail(id, "auth_commit_failed", message, "failed");
+        this.fail(id, "auth_commit_failed", message, terminal);
       } else if (error.code === "client_binding_mismatch" || error.code === "store_malformed") {
-        this.fail(id, "store_unavailable", message);
+        this.fail(id, "store_unavailable", message, terminal);
       } else {
-        this.fail(id, error.code, message);
+        this.fail(id, error.code, message, terminal);
       }
     } finally {
       if (this.authInFlight === attempt) this.authInFlight = null;
+      settle();
     }
   }
 
-  private async startAuth(id: string, signal: AbortSignal): Promise<void> {
+  private async startAuth(
+    id: string,
+    signal: AbortSignal,
+    attempt: { started: boolean },
+  ): Promise<void> {
     const account = this.syntheticAccount;
     let generation = this.generation;
     // Both IPC paths must respect a durability fence, even with a fixture identity.
@@ -332,6 +346,7 @@ export class NativeHostSession {
         this.fail(id, abortCode(signal), "Sign-in was not completed.", "cancelled");
         return;
       }
+      attempt.started = true;
       identity = { clientId: outcome.clientId, subject: outcome.subject };
     }
     if (account && ticket && identity) {
@@ -357,7 +372,8 @@ export class NativeHostSession {
     account: SyntheticAccountConfig,
     signal: AbortSignal,
   ): Promise<void> {
-    const { state, authority, requiresRelogin } = account.store.status();
+    const { state, authority, requiresRelogin } = await account.store.refreshStatus(signal);
+    if (signal.aborted) throw new SyntheticAccountStoreError("cancelled");
     if (state === "unavailable") {
       this.fail(id, "store_unavailable", "Account state is unavailable.");
       return;
@@ -373,7 +389,7 @@ export class NativeHostSession {
     const result = await account.store.refresh(authority, account.refreshSimulation, { signal });
     if (this.disposed) return;
     if (result.outcome === "cancelled") {
-      this.fail(id, abortCode(signal), "Refresh was cancelled.", "cancelled");
+      this.fail(id, abortCode(signal), "Rotation uncertain. Sign in again.", "outcome_unknown");
     } else if (result.outcome === "outcome_unknown") {
       this.fail(id, "refresh_outcome_unknown", "Sign out and sign in again.", "outcome_unknown");
     } else {
@@ -396,7 +412,8 @@ export class NativeHostSession {
     this.generation += 1;
     this.signedIn = false;
     this.inFlight?.controller.abort();
-    this.authInFlight?.controller.abort("auth_logout");
+    const pending = this.authInFlight;
+    pending?.controller.abort("auth_logout");
     if (!this.syntheticAccount) {
       this.complete(id, { signedIn: false, generation: this.generation });
       return;
@@ -404,6 +421,7 @@ export class NativeHostSession {
     this.logoutInFlight = true;
     let result;
     try {
+      if (pending) await pending.settled;
       result = await this.syntheticAccount.store.signOut();
     } catch {
       if (!this.disposed) {

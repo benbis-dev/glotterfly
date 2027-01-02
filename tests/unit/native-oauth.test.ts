@@ -469,7 +469,7 @@ describe("synthetic native OAuth", () => {
               : scenario === "wrong_client"
                 ? "store_unavailable"
                 : "auth_commit_stale";
-          expect(result).toMatchObject({ event: "error", code });
+          expect(result).toMatchObject({ event: "error", terminal: "failed", code });
         }
         await session.host.handle({ v: 1, id: "s1", op: "status" });
         const wire = JSON.stringify(session.messages);

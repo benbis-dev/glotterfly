@@ -2,11 +2,12 @@
 
 ## Status
 
-Prototype slices 1 and 2, approved by Tai on 30 December 2026 as
-"build the prototype" and "continue synthetic OAuth". Synthetic data
-only. This record adds no product
-permission, no live sign-in, no credential, no provider call, no
-persistence, no installer and no release. The product extension in
+Prototype slices 1–4 use synthetic data only. Tai approved slices 1
+and 2 on 30 December 2026 as "build the prototype" and "continue
+synthetic OAuth". No approval is recorded here for slices 3 or 4.
+Slice 4 persists synthetic account data in a disposable plaintext
+store. No product permission, live sign-in, real credential, provider
+call, installer or release is added. The product extension in
 `apps/extension/` is unchanged and still does not request
 `nativeMessaging`; `docs/permissions.md` therefore does not change in
 this slice.
@@ -46,7 +47,7 @@ Included:
   the scope decision carries them.
 - Strict framed protocol: Chrome native messaging framing (4-byte
   little-endian length plus UTF-8 JSON) with a 64 KiB frame bound in
-  both directions, far under Chrome's caps. Closed operation set:
+  both directions, far under Chrome's caps. Slice 1 operation set:
   `hello`, `status`, `translate`, `translate.cancel`, `auth.start`,
   `auth.cancel`, `logout`. The auth operations are reserved shapes
   that fail before start in this slice.
@@ -192,8 +193,9 @@ Included:
   granted scope must include the direct scope, and identity is gated
   cryptographically through an injected validator (jose against a
   synthetic local JWKS in tests) checking signature, issuer, exact
-  audience, expiry and nonce. Tokens and subject are discarded; the
-  only retained state is an in-memory signed-in flag.
+  audience, expiry and nonce. Tokens are discarded. Without a store
+  only an in-memory signed-in flag remains; slice 4 persists the
+  validated synthetic subject and client ID.
 - A second `auth.start` replaces a pending attempt and kills its
   state. Cancel or replacement landing while the listener binds
   never opens the browser, and the host rechecks attempt ownership
@@ -312,14 +314,35 @@ Cancelled account operations distinguish explicit `auth_cancelled` from
 `auth_logout` and sign-in replacement (`auth_replaced`).
 
 `auth.refresh` accepts no account selector. Refresh uses the
-store's generation check and bounded exclusive lock. Revocation clears
-locally; unknown refresh requires sign-in again. A durability fence
-requires explicit logout before either IPC sign-in path can proceed.
-Port EOF cancels other work but lets an accepted logout finish its bounded
-lock wait and clear state without replying. An unconfirmed logout
-reports `outcome_unknown`. A dead writer's lock is never stolen; discard
-the disposable directory after stopping all test processes. This is not
-a Windows named mutex, protected store or durability qualification.
+store's generation check and bounded exclusive lock. Cancellation while
+waiting returns `cancelled`; after simulated rotation starts it returns
+`outcome_unknown` with the cancellation reason and requires fresh sign-in.
+Revocation clears locally. Refresh rechecks a fence under lock before
+advising logout. A persistent fence blocks either IPC sign-in path.
+
+Logout waits for local cancellation to settle. While connected, an
+unconfirmed logout reports `outcome_unknown`. On stdin EOF the host
+attempts an accepted logout without replying. Lock timeout can leave
+state uncleared even with exit code 0. Only child-process stdin closure
+is covered, not Chrome disconnect: Chrome may terminate the host before
+its 11-second drain allowance expires and strand the lock. A dead
+writer's lock is never stolen; discard the disposable directory after
+stopping all test processes. This is not a Windows named mutex,
+protected store or durability qualification.
+
+### Slice 4 acceptance and evidence
+
+- Reject stale or mismatched sign-in commits after exchange as `failed`;
+  report preflight failures as `failed_before_start`. Keep identity,
+  tickets and authority off IPC (`tests/unit/native-oauth.test.ts`).
+- Require isolated accounts, disabled translation, one refresh per
+  generation, truthful cancellation, fence recovery and logout even
+  with zero local lock wait (`tests/unit/synthetic-account-host.test.ts`).
+- Require durable intent and fail-closed recovery across interrupted
+  writes (`tests/unit/synthetic-account-store.test.ts`).
+
+These are automated acceptance cases, not a recorded passing run.
+Windows and Chrome disconnect evidence remain outstanding.
 
 ## Next gates
 

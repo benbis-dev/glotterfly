@@ -250,6 +250,31 @@ describe("synthetic account host processes", () => {
     expect(readFileSync(path, "utf8")).toBe(before);
   });
 
+  it("reports directory creation failure before sign-in starts", async () => {
+    writeFileSync(path, "");
+    const host = await launch({ GLOTTERFLY_SYNTHETIC_ACCOUNT_DIR: join(path, "child") });
+    expect(await host.request("auth.start")).toMatchObject({
+      terminal: "failed_before_start",
+      code: "store_unavailable",
+    });
+  });
+
+  it("does not prescribe logout while a writer holds the fence", async () => {
+    const host = await launch({ GLOTTERFLY_SYNTHETIC_LOCK_TIMEOUT_MS: "0" });
+    await host.request("auth.start");
+    const lock = join(directory, "synthetic-account-store.lock");
+    const fence = join(directory, "synthetic-account-store.uncertain");
+    writeFileSync(lock, "");
+    writeFileSync(fence, "");
+    expect(await host.request("auth.refresh")).toMatchObject({
+      terminal: "failed_before_start",
+      code: "store_lock_contended",
+    });
+    rmSync(fence);
+    rmSync(lock);
+    expect(await host.request("auth.refresh")).toMatchObject({ outcome: "refreshed" });
+  });
+
   it("bounds contention, allows cancellation and never duplicates a refresh", async () => {
     const owner = await launch({ GLOTTERFLY_SYNTHETIC_REFRESH_DELAY_MS: "1500" });
     await owner.request("auth.start");
@@ -264,7 +289,12 @@ describe("synthetic account host processes", () => {
       expect(await other.request(op)).toMatchObject({ code: "store_lock_contended" });
     }
     expect(await other.request("logout")).toMatchObject({ terminal: "outcome_unknown" });
+    const stale = waiter.request("auth.refresh");
     expect(await refresh).toMatchObject({ outcome: "refreshed", generation: 2 });
+    expect(await stale).toMatchObject({
+      terminal: "failed_before_start",
+      code: "auth_commit_stale",
+    });
     expect(readFileSync(counter, "utf8")).toBe("refresh\n");
     expect(await other.request("auth.refresh")).toMatchObject({ generation: 3 });
     expect(await other.request("logout")).toMatchObject({ outcome: "cleared", generation: 4 });
@@ -285,26 +315,56 @@ describe("synthetic account host processes", () => {
     expect(await next.request("logout")).toMatchObject({ outcome: "cleared_uncertain" });
   });
 
-  it("drains logout on EOF while the cancelled refresh releases the lock", async () => {
+  it("suppresses a contended logout reply after EOF without claiming clearance", async () => {
+    const host = await launch({ GLOTTERFLY_SYNTHETIC_LOCK_TIMEOUT_MS: "250" });
+    await host.request("auth.start");
+    const lock = join(directory, "synthetic-account-store.lock");
+    writeFileSync(lock, "");
+    void host.request("logout");
+    await host.close();
+    expect(host.replies).toHaveLength(2);
+    rmSync(lock);
+    expect((await launch({})).hello).toMatchObject({ signedIn: true });
+  });
+
+  it("clears the account when EOF races refresh cancellation and logout", async () => {
     const host = await launch({ GLOTTERFLY_SYNTHETIC_REFRESH_MODE: "hang" });
     await host.request("auth.start");
     void host.request("auth.refresh");
     await waitForRefresh();
     void host.request("logout");
     await host.close();
-    expect(host.replies.some((reply) => reply["id"] === "r4")).toBe(false);
+    // The lock may be released and logout acknowledged before stdin EOF arrives.
+    const replies = host.replies.filter((reply) => reply["id"] === "r4");
+    if (replies.length) expect(replies).toMatchObject([{ outcome: "cleared_uncertain" }]);
     const next = await launch({ GLOTTERFLY_SYNTHETIC_LOCK_TIMEOUT_MS: "0" });
     expect(await next.request("status")).toMatchObject({ accountState: "signed_out" });
     expect(await next.request("auth.start")).toMatchObject({ signedIn: true });
   });
 
-  it("cancels an active refresh before confirming IPC logout", async () => {
+  it("reports uncertain rotation when cancelled after the provider starts", async () => {
     const host = await launch({ GLOTTERFLY_SYNTHETIC_REFRESH_MODE: "hang" });
     await host.request("auth.start");
     const refresh = host.request("auth.refresh");
     await waitForRefresh();
+    await host.request("auth.cancel");
+    expect(await refresh).toMatchObject({ terminal: "outcome_unknown", code: "auth_cancelled" });
+    expect(await host.request("status")).toMatchObject({
+      accountState: "uncertain_requires_relogin",
+      requiresRelogin: true,
+    });
+  });
+
+  it("cancels an active refresh before confirming IPC logout", async () => {
+    const host = await launch({
+      GLOTTERFLY_SYNTHETIC_REFRESH_MODE: "hang",
+      GLOTTERFLY_SYNTHETIC_LOCK_TIMEOUT_MS: "0",
+    });
+    await host.request("auth.start");
+    const refresh = host.request("auth.refresh");
+    await waitForRefresh();
     expect(await host.request("logout")).toMatchObject({ outcome: "cleared_uncertain" });
-    expect(await refresh).toMatchObject({ terminal: "cancelled", code: "auth_logout" });
+    expect(await refresh).toMatchObject({ terminal: "outcome_unknown", code: "auth_logout" });
     expect(await host.request("status")).toMatchObject({ accountState: "signed_out" });
     expect(await host.request("auth.refresh")).toMatchObject({ code: "not_signed_in" });
     expect(readFileSync(counter, "utf8")).toBe("refresh\n");
