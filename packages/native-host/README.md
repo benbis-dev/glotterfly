@@ -37,7 +37,7 @@ through the candidate `.cmd` launcher, and removes the registration
 again. It passed once at PR #19 head
 `e96373db047b4e39a482cdd5854edc7d92f29121` on Windows Server 2025
 x64 with Node 24.24.0 and Playwright Chromium 151.0.7922.34:
-https://github.com/benbis-dev/glotterfly/actions/runs/52770195387
+https://github.com/taibenvenuti/glotterfly/actions/runs/52770195387
 (job 163332731202). This repository does not include a Windows
 workflow for the witness, so that run is retained evidence, not a
 recurring check.
